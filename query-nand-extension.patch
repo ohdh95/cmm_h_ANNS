@@ -1,0 +1,217 @@
+diff --git a/CylonFEMU/hw/femu/femu.c b/CylonFEMU/hw/femu/femu.c
+index 748be05a9..e12e4efda 100644
+--- a/CylonFEMU/hw/femu/femu.c
++++ b/CylonFEMU/hw/femu/femu.c
+@@ -145,6 +145,12 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
+     uint8_t *ptr = (uint8_t *)&n->bar;
+     uint64_t val = 0;
+ 
++    if (n->query_nand_mmio && n->femu_mode == FEMU_CXLSSD_MODE &&
++        addr >= FEMU_QUERY_NAND_BASE && addr < FEMU_QUERY_NAND_END) {
++        return femu_query_nand_read(&n->nand_stats, &n->query_nand_latch,
++                                   &n->query_nand_latch_valid,
++                                   addr - FEMU_QUERY_NAND_BASE, size);
++    }
+     if (addr < sizeof(n->bar)) {
+         memcpy(&val, ptr + addr, size);
+     }
+@@ -246,6 +252,10 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
+ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+ {
+     FemuCtrl *n = (FemuCtrl *)opaque;
++    if (n->query_nand_mmio && n->femu_mode == FEMU_CXLSSD_MODE &&
++        addr >= FEMU_QUERY_NAND_BASE && addr < FEMU_QUERY_NAND_END) {
++        return; /* Read-only telemetry: never forward this write as a doorbell. */
++    }
+     if (addr < sizeof(n->bar)) {
+         nvme_write_bar(n, addr, data, size);
+     } else if (addr >= 0x1000 && addr < 0x1008) {
+@@ -689,6 +699,7 @@ static Property femu_props[] = {
+     DEFINE_PROP_INT32("gc_thres_pcent", FemuCtrl, bb_params.gc_thres_pcent, 75),
+     DEFINE_PROP_INT32("gc_thres_pcent_high", FemuCtrl, bb_params.gc_thres_pcent_high, 95),
+     DEFINE_PROP_STRING("backend_dev", FemuCtrl, bdev_name),
++    DEFINE_PROP_BOOL("query-nand-mmio", FemuCtrl, query_nand_mmio, false),
+     DEFINE_PROP_UINT64("bdev_offset", FemuCtrl, bdev_offset, 0),
+     DEFINE_PROP_UINT64("hpa_base", FemuCtrl, hpa_base, 0),
+     DEFINE_PROP_END_OF_LIST(),
+diff --git a/CylonFEMU/hw/femu/nand-stats.c b/CylonFEMU/hw/femu/nand-stats.c
+index a1b1ade0c..935cf2713 100644
+--- a/CylonFEMU/hw/femu/nand-stats.c
++++ b/CylonFEMU/hw/femu/nand-stats.c
+@@ -59,6 +59,57 @@ FemuNandSnapshot femu_nand_stats_snapshot(FemuNandStats *stats)
+     return snapshot;
+ }
+ 
++static uint64_t query_nand_value(FemuNandStats *stats, FemuNandSnapshot *latch,
++                                bool *valid, uint64_t offset, bool refresh)
++{
++    uint64_t total = 0;
++    switch (offset) {
++    case 0x00: return FEMU_QUERY_NAND_MAGIC;
++    case 0x08: return FEMU_QUERY_NAND_ABI;
++    case 0x10:
++        if (refresh) {
++            *latch = femu_nand_stats_snapshot(stats);
++            *valid = true;
++        }
++        if (!*valid) {
++            return UINT64_MAX;
++        }
++        return latch->reads[FEMU_NAND_CXL_DEMAND_READ];
++    default: break;
++    }
++    if (!*valid) {
++        return UINT64_MAX;
++    }
++    switch (offset) {
++    case 0x18: return latch->generation;
++    case 0x20:
++    case 0x28:
++        for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; ++i) {
++            total += latch->reads[i];
++        }
++        return offset == 0x20 ? total : total - latch->reads[FEMU_NAND_CXL_DEMAND_READ];
++    case 0x30: return latch->cxl_read_unmapped_programs;
++    default: return UINT64_MAX;
++    }
++}
++
++uint64_t femu_query_nand_read(FemuNandStats *stats, FemuNandSnapshot *latch,
++                            bool *valid, uint64_t offset, unsigned size)
++{
++    uint64_t value;
++    /* NVMe BAR0 defaults to 4-byte dispatch in memory_access_size(). One
++     * guest MOVQ is consequently split into low/high DWORD reads. Latch on
++     * the low half only, retaining it across a concurrent count/reset.
++     * Do not change the standard NVMe BAR's access rules.
++     */
++    if ((size != 4 && size != 8) || (offset & (size - 1))) {
++        return UINT64_MAX;
++    }
++    value = query_nand_value(stats, latch, valid, offset & ~UINT64_C(7),
++                             !(offset & 4));
++    return size == 8 ? value : (uint32_t)(value >> ((offset & 4) * 8));
++}
++
+ char *femu_nand_stats_json(FemuNandStats *stats, uint64_t page_bytes)
+ {
+     static const char *names[FEMU_NAND_ORIGIN_COUNT] = {
+diff --git a/CylonFEMU/include/hw/femu/femu.h b/CylonFEMU/include/hw/femu/femu.h
+index cdf9b05c2..9a19c16d8 100644
+--- a/CylonFEMU/include/hw/femu/femu.h
++++ b/CylonFEMU/include/hw/femu/femu.h
+@@ -1224,6 +1224,9 @@ typedef struct FemuCtrl {
+     FemuCXLOps      cxl_mem_ops;
+     QemuMutex       mutex;
+     FemuNandStats   nand_stats;
++    bool           query_nand_mmio;
++    bool           query_nand_latch_valid;
++    FemuNandSnapshot query_nand_latch;
+ 
+     /* Dram buffer properties */
+     uint32_t        bufsz;
+diff --git a/CylonFEMU/include/hw/femu/nand-stats.h b/CylonFEMU/include/hw/femu/nand-stats.h
+index 2bdb93f8b..9a74db1fa 100644
+--- a/CylonFEMU/include/hw/femu/nand-stats.h
++++ b/CylonFEMU/include/hw/femu/nand-stats.h
+@@ -30,6 +30,18 @@ typedef struct FemuNandStats {
+     FemuNandSnapshot value;
+ } FemuNandStats;
+ 
++/* Opt-in EXP43 read-only telemetry in a reserved part of NVMe BAR0.
++ * CXL device-memory accesses do not use this aperture. An aligned 64-bit read
++ * of DEMAND latches a coherent snapshot; subsequent register reads use it.
++ * Single diagnostic reader only. Neither snapshot nor writes reset anything.
++ */
++#define FEMU_QUERY_NAND_BASE 0xe00
++#define FEMU_QUERY_NAND_END  0xe40
++#define FEMU_QUERY_NAND_MAGIC UINT64_C(0x315952514e4c5943)
++#define FEMU_QUERY_NAND_ABI   ((UINT64_C(4096) << 32) | 1)
++uint64_t femu_query_nand_read(FemuNandStats *stats, FemuNandSnapshot *latch,
++                            bool *valid, uint64_t offset, unsigned size);
++
+ void femu_nand_stats_init(FemuNandStats *stats);
+ void femu_nand_stats_destroy(FemuNandStats *stats);
+ void femu_nand_stats_read(FemuNandStats *stats, FemuNandOrigin origin);
+diff --git a/CylonFEMU/tests/unit/test-femu-nand-stats.c b/CylonFEMU/tests/unit/test-femu-nand-stats.c
+index 635ef1296..1e8dcdc4f 100644
+--- a/CylonFEMU/tests/unit/test-femu-nand-stats.c
++++ b/CylonFEMU/tests/unit/test-femu-nand-stats.c
+@@ -117,11 +117,77 @@ static void test_concurrent(void)
+     femu_nand_stats_destroy(&stats);
+ }
+ 
++static void test_query_mmio(void)
++{
++    FemuNandStats stats;
++    FemuNandSnapshot latch = {0};
++    bool valid = false;
++    femu_nand_stats_init(&stats);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0, 8), ==, FEMU_QUERY_NAND_MAGIC);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 8, 8), ==, FEMU_QUERY_NAND_ABI);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, UINT64_MAX);
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    femu_nand_stats_read(&stats, FEMU_NAND_NVME_READ);
++    femu_nand_stats_unmapped_program(&stats);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 1);
++    femu_nand_stats_reset(&stats);
++    /* Reset after latching cannot tear a single snapshot across registers. */
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, 0);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x20, 8), ==, 2);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x28, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x30, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 2), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x11, 8), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x38, 8), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 0);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 0);
++    g_assert_cmpuint(femu_nand_stats_snapshot(&stats).generation, ==, 1);
++    femu_nand_stats_destroy(&stats);
++}
++
++static uint64_t split_read(FemuNandStats *s, FemuNandSnapshot *l, bool *valid,
++                           uint64_t offset)
++{
++    uint64_t low = femu_query_nand_read(s, l, valid, offset, 4);
++    uint64_t high = femu_query_nand_read(s, l, valid, offset + 4, 4);
++    return low | (high << 32);
++}
++
++static void test_query_split_mmio(void)
++{
++    FemuNandStats stats;
++    FemuNandSnapshot latch = {0};
++    bool valid = false;
++    femu_nand_stats_init(&stats);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0), ==, FEMU_QUERY_NAND_MAGIC);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 8), ==, FEMU_QUERY_NAND_ABI);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x14, 4), ==, UINT32_MAX);
++    /* Exercise carry and reset between two bus fragments without billions
++     * of requests. This isolated unit fixture has no concurrent workers.
++     */
++    stats.value.reads[FEMU_NAND_CXL_DEMAND_READ] = UINT64_C(0x12345678ffffffff);
++    stats.value.generation = UINT64_C(0x2222222233333333);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 4), ==, UINT32_MAX);
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x14, 4), ==, 0x12345678);
++    femu_nand_stats_reset(&stats);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x18), ==, UINT64_C(0x2222222233333333));
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x20), ==, UINT64_C(0x12345678ffffffff));
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x10), ==, 0);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x18), ==, UINT64_C(0x2222222233333334));
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x12, 4), ==, UINT64_MAX);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x38), ==, UINT64_MAX);
++    femu_nand_stats_destroy(&stats);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     g_test_add_func("/nand-stats/reset-snapshot", test_reset_snapshot);
+     g_test_add_func("/nand-stats/json", test_json);
+     g_test_add_func("/nand-stats/concurrent", test_concurrent);
++    g_test_add_func("/nand-stats/query-mmio", test_query_mmio);
++    g_test_add_func("/nand-stats/query-split-mmio", test_query_split_mmio);
+     return g_test_run();
+ }

@@ -1,0 +1,10 @@
+[options]
+kvm = enabled
+slirp = enabled
+docs = disabled
+prefix = /usr/local
+wrap_mode = nodownload
+
+[properties]
+native_file = ['/home/ohdh95/graduate_work/Cylon/worktrees/exp43-query-nand/CylonFEMU/build-query-nand-v2/config-meson.cross']
+

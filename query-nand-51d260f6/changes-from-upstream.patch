@@ -1,0 +1,1234 @@
+diff --git a/CylonFEMU/hw/femu/bbssd/buffer.c b/CylonFEMU/hw/femu/bbssd/buffer.c
+index e6e6d9b76..13a7111a6 100644
+--- a/CylonFEMU/hw/femu/bbssd/buffer.c
++++ b/CylonFEMU/hw/femu/bbssd/buffer.c
+@@ -173,14 +173,27 @@ bool buffer_insert_entry(struct buffer *b, struct buffer_entry *bentry, int pref
+ 	if (prefetch == INSERT_PREFETCH) {
+ 		// printf("[FEMU CXL] Prefetch start: lpn: %lx, prefetch: %lx - %lx\n",(*bentry)->lpn, start_lpn, end_lpn-1);
+ 		for(lpn = start_lpn; lpn < end_lpn; lpn++){
++			bool already_resident;
++			int inserted;
++
+ 			if (!valid_lpn(b->ssd, lpn))
+ 				continue;
+ 
+ 			pbentry = buffer_lookup_entry(b, lpn);
++			already_resident = pbentry != NULL;
+ 			if (!pbentry) {
+ 				pbentry = buffer_entry_init(b, lpn);
+ 			}
+-			b->ops.insert_entry(b, pbentry);
++			inserted = b->ops.insert_entry(b, pbentry);
++			/* Preserve policy callbacks on resident pages, but do not count a fill.
++			 * Use LPN after insert: an eviction may invalidate the entry pointer.
++			 * Upstream Next-N admits pages without issuing modeled NAND_READ.
++			 */
++			if (already_resident) {
++				femu_nand_stats_prefetch_page(b->ssd->nand_stats, true);
++			} else if (inserted > 0 && buffer_lookup_entry(b, lpn)) {
++				femu_nand_stats_prefetch_page(b->ssd->nand_stats, false);
++			}
+ 		}
+ 		// printf(">>> Done\n");
+ 	}
+@@ -315,4 +328,4 @@ void buffer_destroy_set(struct buffer *buffer)
+ 
+     free(buffer->sets);
+     printf("Destroying buffer done. WAY: %d, n_set: %ld\n", n_way, n_set);
+-}
+\ No newline at end of file
++}
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl.c b/CylonFEMU/hw/femu/bbssd/ftl.c
+index 4a0b87c93..bda3800be 100644
+--- a/CylonFEMU/hw/femu/bbssd/ftl.c
++++ b/CylonFEMU/hw/femu/bbssd/ftl.c
+@@ -445,6 +445,7 @@ void ssd_init(FemuCtrl *n)
+     struct ssd *ssd = n->ssd;
+     struct ssdparams *spp = &ssd->sp;
+     ssd->b = n->mbe;
++    ssd->nand_stats = &n->nand_stats;
+     ssd->buffer_way = n->buffer_way;
+ 
+     ftl_assert(ssd);
+@@ -544,7 +545,7 @@ static inline struct nand_page *get_pg(struct ssd *ssd, struct ppa *ppa)
+ }
+ 
+ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+-        nand_cmd *ncmd)
++        nand_cmd *ncmd, FemuNandOrigin origin)
+ {
+     int c = ncmd->cmd;
+     uint64_t cmd_stime = (ncmd->stime == 0) ? \
+@@ -556,6 +557,8 @@ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+ 
+     switch (c) {
+     case NAND_READ:
++        /* One count per modeled page read; never count cache lookup/eviction. */
++        femu_nand_stats_read(ssd->nand_stats, origin);
+         /* read: perform NAND cmd first */
+         nand_stime = (lun->next_lun_avail_time < cmd_stime) ? cmd_stime : \
+                      lun->next_lun_avail_time;
+@@ -574,6 +577,9 @@ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+         break;
+ 
+     case NAND_WRITE:
++        if (origin == FEMU_NAND_CXL_DEMAND_READ) {
++            femu_nand_stats_unmapped_program(ssd->nand_stats);
++        }
+         /* write: transfer data through channel first */
+         nand_stime = (lun->next_lun_avail_time < cmd_stime) ? cmd_stime : \
+                      lun->next_lun_avail_time;
+@@ -712,7 +718,7 @@ static void gc_read_page(struct ssd *ssd, struct ppa *ppa)
+         gcr.type = GC_IO;
+         gcr.cmd = NAND_READ;
+         gcr.stime = 0;
+-        ssd_advance_status(ssd, ppa, &gcr);
++        ssd_advance_status(ssd, ppa, &gcr, FEMU_NAND_GC);
+     }
+ }
+ 
+@@ -740,7 +746,7 @@ static uint64_t gc_write_page(struct ssd *ssd, struct ppa *old_ppa)
+         gcw.type = GC_IO;
+         gcw.cmd = NAND_WRITE;
+         gcw.stime = 0;
+-        ssd_advance_status(ssd, &new_ppa, &gcw);
++        ssd_advance_status(ssd, &new_ppa, &gcw, FEMU_NAND_GC);
+     }
+ 
+     /* advance per-ch gc_endtime as well */
+@@ -844,7 +850,7 @@ static int do_gc(struct ssd *ssd, bool force)
+                 gce.type = GC_IO;
+                 gce.cmd = NAND_ERASE;
+                 gce.stime = 0;
+-                ssd_advance_status(ssd, &ppa, &gce);
++                ssd_advance_status(ssd, &ppa, &gce, FEMU_NAND_GC);
+             }
+ 
+             lunp->gc_endtime = lunp->next_lun_avail_time;
+@@ -886,7 +892,7 @@ static uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
+         srd.type = USER_IO;
+         srd.cmd = NAND_READ;
+         srd.stime = req->stime;
+-        sublat = ssd_advance_status(ssd, &ppa, &srd);
++        sublat = ssd_advance_status(ssd, &ppa, &srd, FEMU_NAND_NVME_READ);
+         maxlat = (sublat > maxlat) ? sublat : maxlat;
+     }
+ 
+@@ -990,7 +996,7 @@ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+             srd.type = USER_IO;
+             srd.cmd = NAND_READ;
+             srd.stime = req->stime;
+-            sublat = ssd_advance_status(ssd, &ppa, &srd);
++            sublat = ssd_advance_status(ssd, &ppa, &srd, FEMU_NAND_NVME_WRITE_FETCH);
+             maxlat = (sublat > maxlat) ? sublat : maxlat;
+ 
+             bentry = buffer_entry_init(buffer, lpn);
+@@ -1168,7 +1174,8 @@ static void *ftl_thread(void *arg)
+                     ppa = get_maptbl_ent(ssd, lpn);
+                     if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
+                         creq->ncmd->cmd = NAND_READ;
+-                        lat += ssd_advance_status(ssd, &ppa, creq->ncmd);
++                        lat += ssd_advance_status(ssd, &ppa, creq->ncmd,
++                            read ? FEMU_NAND_CXL_DEMAND_READ : FEMU_NAND_CXL_WRITE_FETCH);
+                         // backend_memcpy(ssd, ppa, bentry->idx, NAND_TO_BUF);
+                     }
+                     else {
+@@ -1187,7 +1194,8 @@ static void *ftl_thread(void *arg)
+                         ssd_advance_write_pointer(ssd);
+ 
+                         creq->ncmd->cmd = NAND_WRITE;
+-                        lat += ssd_advance_status(ssd, &new_ppa, creq->ncmd);
++                        lat += ssd_advance_status(ssd, &new_ppa, creq->ncmd,
++                            read ? FEMU_NAND_CXL_DEMAND_READ : FEMU_NAND_CXL_WRITE_FETCH);
+                         
+                     }
+                     creq->expire_time += lat;
+@@ -1281,7 +1289,7 @@ int flush_pg(struct ssd* ssd, lpn_t lpn)
+     swr.cmd = NAND_WRITE;
+     swr.stime = 0;
+     /* get latency statistics */
+-    curlat = ssd_advance_status(ssd, &ppa, &swr);
++    curlat = ssd_advance_status(ssd, &ppa, &swr, FEMU_NAND_OTHER);
+     maxlat = (curlat > maxlat) ? curlat : maxlat;
+ 
+     new_lun = get_lun(ssd, &ppa);
+@@ -1290,4 +1298,4 @@ int flush_pg(struct ssd* ssd, lpn_t lpn)
+     maxlat = (curlat > maxlat) ? curlat : maxlat;
+ // }
+     return 0;
+-}
+\ No newline at end of file
++}
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl.h b/CylonFEMU/hw/femu/bbssd/ftl.h
+index be4612cad..659c17cf2 100644
+--- a/CylonFEMU/hw/femu/bbssd/ftl.h
++++ b/CylonFEMU/hw/femu/bbssd/ftl.h
+@@ -235,6 +235,7 @@ struct ssd {
+     struct ssdparams sp;
+     struct ssd_channel *ch;
+     struct SsdDramBackend *b;
++    FemuNandStats *nand_stats;
+     int buffer_way;
+ 
+     struct ppa *maptbl; /* page level mapping table */
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxlssd.c b/CylonFEMU/hw/femu/cxlssd/cxlssd.c
+index cfbf87a09..da7f01453 100644
+--- a/CylonFEMU/hw/femu/cxlssd/cxlssd.c
++++ b/CylonFEMU/hw/femu/cxlssd/cxlssd.c
+@@ -73,7 +73,10 @@ static void cxlssd_init(FemuCtrl *n, Error **errp)
+     femu_kvm_set_user_memory_region(n);
+     ssd_init(n);
+ 
+-    mem_acc_log_file = fopen("/home/necsst/cxlssd_log.txt", "w+");
++    /* Launch with a dedicated, writable run directory. Do not require another
++     * user's home directory or mix output from independent experiments.
++     */
++    mem_acc_log_file = fopen("cxlssd_log.txt", "w+");
+ 
+     n->io_logfile = NULL;//fopen("/home/necsst/cxlssd_io.log", "w+");
+     n->lognum = 0;
+@@ -481,7 +484,7 @@ static uint16_t get_lsa(struct FemuCtrl *n, void *buf, uint64_t size, uint64_t o
+     
+     char new_logfilename[100];
+     uint64_t time;
+-    f = fopen("/home/necsst/cxlssd_buffer.txt", "a+");
++    f = fopen("cxlssd_buffer.txt", "a+");
+     assert(f != NULL);
+     struct buffer *buffer = &n->ssd->dram_buffer;
+     switch(size) {
+@@ -534,7 +537,7 @@ static uint16_t get_lsa(struct FemuCtrl *n, void *buf, uint64_t size, uint64_t o
+     
+     case 13:
+         n->lognum++;
+-        sprintf(new_logfilename, "/home/necsst/log/cxlssd_log%d", n->lognum);
++        snprintf(new_logfilename, sizeof(new_logfilename), "cxlssd_log%d", n->lognum);
+         n->io_logfile = fopen(new_logfilename, "w+");
+         break;
+     case 15:
+@@ -659,4 +662,3 @@ int nvme_register_cxlssd(FemuCtrl *n)
+     };
+     return 0;
+ }
+-
+diff --git a/CylonFEMU/hw/femu/femu.c b/CylonFEMU/hw/femu/femu.c
+index 8637788c3..e12e4efda 100644
+--- a/CylonFEMU/hw/femu/femu.c
++++ b/CylonFEMU/hw/femu/femu.c
+@@ -145,6 +145,12 @@ static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size)
+     uint8_t *ptr = (uint8_t *)&n->bar;
+     uint64_t val = 0;
+ 
++    if (n->query_nand_mmio && n->femu_mode == FEMU_CXLSSD_MODE &&
++        addr >= FEMU_QUERY_NAND_BASE && addr < FEMU_QUERY_NAND_END) {
++        return femu_query_nand_read(&n->nand_stats, &n->query_nand_latch,
++                                   &n->query_nand_latch_valid,
++                                   addr - FEMU_QUERY_NAND_BASE, size);
++    }
+     if (addr < sizeof(n->bar)) {
+         memcpy(&val, ptr + addr, size);
+     }
+@@ -246,6 +252,10 @@ static void nvme_process_db_io(FemuCtrl *n, hwaddr addr, int val)
+ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+ {
+     FemuCtrl *n = (FemuCtrl *)opaque;
++    if (n->query_nand_mmio && n->femu_mode == FEMU_CXLSSD_MODE &&
++        addr >= FEMU_QUERY_NAND_BASE && addr < FEMU_QUERY_NAND_END) {
++        return; /* Read-only telemetry: never forward this write as a doorbell. */
++    }
+     if (addr < sizeof(n->bar)) {
+         nvme_write_bar(n, addr, data, size);
+     } else if (addr >= 0x1000 && addr < 0x1008) {
+@@ -689,6 +699,7 @@ static Property femu_props[] = {
+     DEFINE_PROP_INT32("gc_thres_pcent", FemuCtrl, bb_params.gc_thres_pcent, 75),
+     DEFINE_PROP_INT32("gc_thres_pcent_high", FemuCtrl, bb_params.gc_thres_pcent_high, 95),
+     DEFINE_PROP_STRING("backend_dev", FemuCtrl, bdev_name),
++    DEFINE_PROP_BOOL("query-nand-mmio", FemuCtrl, query_nand_mmio, false),
+     DEFINE_PROP_UINT64("bdev_offset", FemuCtrl, bdev_offset, 0),
+     DEFINE_PROP_UINT64("hpa_base", FemuCtrl, hpa_base, 0),
+     DEFINE_PROP_END_OF_LIST(),
+@@ -699,6 +710,60 @@ static const VMStateDescription femu_vmstate = {
+     .unmigratable = 1,
+ };
+ 
++static bool femu_nand_stats_ready(FemuCtrl *n, Error **errp)
++{
++    if (!DEVICE(n)->realized || !n->ssd ||
++        (n->femu_mode != FEMU_CXLSSD_MODE && n->femu_mode != FEMU_BBSSD_MODE)) {
++        error_setg(errp, "NAND counters require a realized CXLSSD/BBSSD device");
++        return false;
++    }
++    return true;
++}
++
++static char *femu_get_nand_reads(Object *obj, Error **errp)
++{
++    FemuCtrl *n = FEMU(obj);
++    char *counts, *result;
++
++    if (!femu_nand_stats_ready(n, errp)) {
++        return NULL;
++    }
++    counts = femu_nand_stats_json(&n->nand_stats,
++                                (uint64_t)n->bb_params.secsz * n->bb_params.secs_per_pg);
++    result = g_strdup_printf("{\"femu_mode\":%u,\"device_prefetch_degree\":%u,"
++                             "\"cxl_skip_ftl\":%u,%s", n->femu_mode,
++                             n->prefetch_degree, n->cxl_skip_ftl, counts + 1);
++    g_free(counts);
++    return result;
++}
++
++static void femu_reset_nand_reads(Object *obj, bool value, Error **errp)
++{
++    FemuCtrl *n = FEMU(obj);
++
++    if (!value) {
++        error_setg(errp, "write true to nand-read-reset; false is not an action");
++        return;
++    }
++    if (!femu_nand_stats_ready(n, errp)) {
++        return;
++    }
++    /* Linearized with model issue. Caller must quiesce workload for a run boundary.
++     * No cache, policy history, NAND mappings, queues or timing state are changed.
++     */
++    femu_nand_stats_reset(&n->nand_stats);
++}
++
++static void femu_instance_init(Object *obj)
++{
++    femu_nand_stats_init(&FEMU(obj)->nand_stats);
++}
++
++static void femu_instance_finalize(Object *obj)
++{
++    femu_nand_stats_destroy(&FEMU(obj)->nand_stats);
++}
++
+ static void femu_class_init(ObjectClass *oc, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(oc);
+@@ -715,12 +780,16 @@ static void femu_class_init(ObjectClass *oc, void *data)
+     dc->desc = "FEMU Non-Volatile Memory Express";
+     device_class_set_props(dc, femu_props);
+     dc->vmsd = &femu_vmstate;
++    object_class_property_add_str(oc, "nand-read-stats", femu_get_nand_reads, NULL);
++    object_class_property_add_bool(oc, "nand-read-reset", NULL, femu_reset_nand_reads);
+ }
+ 
+ static const TypeInfo femu_info = {
+     .name          = "femu",
+     .parent        = TYPE_PCI_DEVICE,
+     .instance_size = sizeof(FemuCtrl),
++    .instance_init = femu_instance_init,
++    .instance_finalize = femu_instance_finalize,
+     .class_init    = femu_class_init,
+     .interfaces = (InterfaceInfo[]) {
+         { INTERFACE_PCIE_DEVICE },
+diff --git a/CylonFEMU/hw/femu/meson.build b/CylonFEMU/hw/femu/meson.build
+index 6cde60f6b..faa045b34 100644
+--- a/CylonFEMU/hw/femu/meson.build
++++ b/CylonFEMU/hw/femu/meson.build
+@@ -1 +1,2 @@
+ system_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('kvm_ext.c', 'dma.c', 'intr.c', 'nvme-util.c', 'nvme-admin.c', 'nvme-io.c', 'femu.c', 'nossd/nop.c', 'nand/nand.c', 'timing-model/timing.c', 'ocssd/oc12.c', 'ocssd/oc20.c', 'zns/zns.c', 'cxlssd/cxlssd.c', 'bbssd/bb.c', 'bbssd/ftl.c', 'bbssd/buffer.c', 'bbssd/fifo.c', 'bbssd/s3fifo.c', 'bbssd/lifo.c', 'bbssd/clock.c', 'lib/pqueue.c', 'lib/rte_ring.c', 'backend/dram.c'))
++system_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('nand-stats.c'))
+diff --git a/CylonFEMU/hw/femu/nand-stats.c b/CylonFEMU/hw/femu/nand-stats.c
+new file mode 100644
+index 000000000..935cf2713
+--- /dev/null
++++ b/CylonFEMU/hw/femu/nand-stats.c
+@@ -0,0 +1,138 @@
++#include "qemu/osdep.h"
++#include "hw/femu/nand-stats.h"
++
++void femu_nand_stats_init(FemuNandStats *stats)
++{
++    memset(&stats->value, 0, sizeof(stats->value));
++    qemu_mutex_init(&stats->lock);
++}
++
++void femu_nand_stats_destroy(FemuNandStats *stats)
++{
++    qemu_mutex_destroy(&stats->lock);
++}
++
++void femu_nand_stats_read(FemuNandStats *stats, FemuNandOrigin origin)
++{
++    assert(origin >= 0 && origin < FEMU_NAND_ORIGIN_COUNT);
++    qemu_mutex_lock(&stats->lock);
++    stats->value.reads[origin]++;
++    qemu_mutex_unlock(&stats->lock);
++}
++
++void femu_nand_stats_unmapped_program(FemuNandStats *stats)
++{
++    qemu_mutex_lock(&stats->lock);
++    stats->value.cxl_read_unmapped_programs++;
++    qemu_mutex_unlock(&stats->lock);
++}
++
++void femu_nand_stats_reset(FemuNandStats *stats)
++{
++    uint64_t generation;
++
++    qemu_mutex_lock(&stats->lock);
++    generation = stats->value.generation + 1;
++    memset(&stats->value, 0, sizeof(stats->value));
++    stats->value.generation = generation;
++    qemu_mutex_unlock(&stats->lock);
++}
++
++void femu_nand_stats_prefetch_page(FemuNandStats *stats, bool already_resident)
++{
++    qemu_mutex_lock(&stats->lock);
++    if (already_resident) {
++        stats->value.prefetch_resident_skips++;
++    } else {
++        stats->value.prefetch_new_pages++;
++    }
++    qemu_mutex_unlock(&stats->lock);
++}
++
++FemuNandSnapshot femu_nand_stats_snapshot(FemuNandStats *stats)
++{
++    FemuNandSnapshot snapshot;
++
++    qemu_mutex_lock(&stats->lock);
++    snapshot = stats->value;
++    qemu_mutex_unlock(&stats->lock);
++    return snapshot;
++}
++
++static uint64_t query_nand_value(FemuNandStats *stats, FemuNandSnapshot *latch,
++                                bool *valid, uint64_t offset, bool refresh)
++{
++    uint64_t total = 0;
++    switch (offset) {
++    case 0x00: return FEMU_QUERY_NAND_MAGIC;
++    case 0x08: return FEMU_QUERY_NAND_ABI;
++    case 0x10:
++        if (refresh) {
++            *latch = femu_nand_stats_snapshot(stats);
++            *valid = true;
++        }
++        if (!*valid) {
++            return UINT64_MAX;
++        }
++        return latch->reads[FEMU_NAND_CXL_DEMAND_READ];
++    default: break;
++    }
++    if (!*valid) {
++        return UINT64_MAX;
++    }
++    switch (offset) {
++    case 0x18: return latch->generation;
++    case 0x20:
++    case 0x28:
++        for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; ++i) {
++            total += latch->reads[i];
++        }
++        return offset == 0x20 ? total : total - latch->reads[FEMU_NAND_CXL_DEMAND_READ];
++    case 0x30: return latch->cxl_read_unmapped_programs;
++    default: return UINT64_MAX;
++    }
++}
++
++uint64_t femu_query_nand_read(FemuNandStats *stats, FemuNandSnapshot *latch,
++                            bool *valid, uint64_t offset, unsigned size)
++{
++    uint64_t value;
++    /* NVMe BAR0 defaults to 4-byte dispatch in memory_access_size(). One
++     * guest MOVQ is consequently split into low/high DWORD reads. Latch on
++     * the low half only, retaining it across a concurrent count/reset.
++     * Do not change the standard NVMe BAR's access rules.
++     */
++    if ((size != 4 && size != 8) || (offset & (size - 1))) {
++        return UINT64_MAX;
++    }
++    value = query_nand_value(stats, latch, valid, offset & ~UINT64_C(7),
++                             !(offset & 4));
++    return size == 8 ? value : (uint32_t)(value >> ((offset & 4) * 8));
++}
++
++char *femu_nand_stats_json(FemuNandStats *stats, uint64_t page_bytes)
++{
++    static const char *names[FEMU_NAND_ORIGIN_COUNT] = {
++        "cxl_demand_read", "cxl_write_fetch", "nvme_read", "nvme_write_fetch",
++        "prefetch", "gc", "other",
++    };
++    FemuNandSnapshot s = femu_nand_stats_snapshot(stats);
++    GString *json = g_string_new("{\"schema\":\"femu-nand-reads-v2\"");
++    uint64_t total = 0;
++
++    g_string_append_printf(json, ",\"generation\":%" PRIu64
++                           ",\"page_bytes\":%" PRIu64, s.generation, page_bytes);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        total += s.reads[i];
++        g_string_append_printf(json, ",\"%s\":%" PRIu64, names[i], s.reads[i]);
++    }
++    g_string_append_printf(json, ",\"total\":%" PRIu64
++                           ",\"cxl_read_unmapped_programs\":%" PRIu64
++                           ",\"prefetch_new_pages\":%" PRIu64
++                           ",\"prefetch_resident_skips\":%" PRIu64
++                           ",\"prefetch_page_count_point\":\"cache_admission\""
++                           ",\"count_point\":\"model_issue\"}",
++                           total, s.cxl_read_unmapped_programs,
++                           s.prefetch_new_pages, s.prefetch_resident_skips);
++    return g_string_free(json, false);
++}
+diff --git a/CylonFEMU/include/hw/femu/femu.h b/CylonFEMU/include/hw/femu/femu.h
+index 4b8fa293a..9a19c16d8 100644
+--- a/CylonFEMU/include/hw/femu/femu.h
++++ b/CylonFEMU/include/hw/femu/femu.h
+@@ -16,6 +16,7 @@
+ #include "hw/femu/inc/rte_ring.h"
+ #include "hw/femu/inc/pqueue.h"
+ #include "hw/femu/nand/nand.h"
++#include "hw/femu/nand-stats.h"
+ #include "hw/femu/timing-model/timing.h"
+ #include <immintrin.h>
+ 
+@@ -1222,6 +1223,10 @@ typedef struct FemuCtrl {
+     MemoryRegion    cxl_mr; //Memory region for cxl.mem
+     FemuCXLOps      cxl_mem_ops;
+     QemuMutex       mutex;
++    FemuNandStats   nand_stats;
++    bool           query_nand_mmio;
++    bool           query_nand_latch_valid;
++    FemuNandSnapshot query_nand_latch;
+ 
+     /* Dram buffer properties */
+     uint32_t        bufsz;
+diff --git a/CylonFEMU/include/hw/femu/nand-stats.h b/CylonFEMU/include/hw/femu/nand-stats.h
+new file mode 100644
+index 000000000..9a74db1fa
+--- /dev/null
++++ b/CylonFEMU/include/hw/femu/nand-stats.h
+@@ -0,0 +1,54 @@
++/* Model-issued NAND page reads, not CPU/CXL transactions or cache hit rate. */
++#ifndef FEMU_NAND_STATS_H
++#define FEMU_NAND_STATS_H
++
++#include "qemu/thread.h"
++
++typedef enum FemuNandOrigin {
++    FEMU_NAND_CXL_DEMAND_READ,
++    FEMU_NAND_CXL_WRITE_FETCH,
++    FEMU_NAND_NVME_READ,
++    FEMU_NAND_NVME_WRITE_FETCH,
++    FEMU_NAND_PREFETCH,
++    FEMU_NAND_GC,
++    FEMU_NAND_OTHER,
++    FEMU_NAND_ORIGIN_COUNT,
++} FemuNandOrigin;
++
++typedef struct FemuNandSnapshot {
++    uint64_t generation;
++    uint64_t reads[FEMU_NAND_ORIGIN_COUNT];
++    /* A read of an unmapped LPN programs a page in upstream Cylon. */
++    uint64_t cxl_read_unmapped_programs;
++    /* Logical Next-N cache admissions, NOT modeled NAND reads. */
++    uint64_t prefetch_new_pages;
++    uint64_t prefetch_resident_skips;
++} FemuNandSnapshot;
++
++typedef struct FemuNandStats {
++    QemuMutex lock;
++    FemuNandSnapshot value;
++} FemuNandStats;
++
++/* Opt-in EXP43 read-only telemetry in a reserved part of NVMe BAR0.
++ * CXL device-memory accesses do not use this aperture. An aligned 64-bit read
++ * of DEMAND latches a coherent snapshot; subsequent register reads use it.
++ * Single diagnostic reader only. Neither snapshot nor writes reset anything.
++ */
++#define FEMU_QUERY_NAND_BASE 0xe00
++#define FEMU_QUERY_NAND_END  0xe40
++#define FEMU_QUERY_NAND_MAGIC UINT64_C(0x315952514e4c5943)
++#define FEMU_QUERY_NAND_ABI   ((UINT64_C(4096) << 32) | 1)
++uint64_t femu_query_nand_read(FemuNandStats *stats, FemuNandSnapshot *latch,
++                            bool *valid, uint64_t offset, unsigned size);
++
++void femu_nand_stats_init(FemuNandStats *stats);
++void femu_nand_stats_destroy(FemuNandStats *stats);
++void femu_nand_stats_read(FemuNandStats *stats, FemuNandOrigin origin);
++void femu_nand_stats_unmapped_program(FemuNandStats *stats);
++void femu_nand_stats_prefetch_page(FemuNandStats *stats, bool already_resident);
++void femu_nand_stats_reset(FemuNandStats *stats);
++FemuNandSnapshot femu_nand_stats_snapshot(FemuNandStats *stats);
++char *femu_nand_stats_json(FemuNandStats *stats, uint64_t page_bytes);
++
++#endif
+diff --git a/CylonFEMU/tests/unit/meson.build b/CylonFEMU/tests/unit/meson.build
+index 93977cc32..d6fc99e57 100644
+--- a/CylonFEMU/tests/unit/meson.build
++++ b/CylonFEMU/tests/unit/meson.build
+@@ -50,6 +50,7 @@ tests = {
+   'test-qapi-util': [],
+   'test-interval-tree': [],
+   'test-xs-node': [qom],
++  'test-femu-nand-stats': [meson.project_source_root() / 'hw/femu/nand-stats.c'],
+ }
+ 
+ if have_system or have_tools
+@@ -195,3 +196,21 @@ foreach test_name, extra: tests
+        priority: slow_tests.get(test_name, 30),
+        suite: ['unit'])
+ endforeach
++
++if targetos == 'linux' and host_machine.cpu_family() == 'x86_64'
++  prefetch_counts_test = executable('test-femu-prefetch-counts',
++      files('test-femu-prefetch-counts.c'),
++      meson.project_source_root() / 'hw/femu/bbssd/buffer.c',
++      meson.project_source_root() / 'hw/femu/bbssd/fifo.c',
++      meson.project_source_root() / 'hw/femu/nand-stats.c', genh,
++      dependencies: [qemuutil])
++  test('test-femu-prefetch-counts', prefetch_counts_test, suite: ['unit'])
++
++  nand_ftl_test = executable('test-femu-nand-ftl',
++      files('test-femu-nand-ftl.c'),
++      meson.project_source_root() / 'hw/femu/nand-stats.c', genh,
++      dependencies: [qemuutil],
++      c_args: ['-ffunction-sections', '-fdata-sections'],
++      link_args: ['-Wl,--gc-sections'])
++  test('test-femu-nand-ftl', nand_ftl_test, suite: ['unit'])
++endif
+diff --git a/CylonFEMU/tests/unit/test-femu-nand-ftl.c b/CylonFEMU/tests/unit/test-femu-nand-ftl.c
+new file mode 100644
+index 000000000..1d3003fef
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-nand-ftl.c
+@@ -0,0 +1,111 @@
++/* Compile the actual FTL, dropping unused VM setup paths at link time.
++ * This tests model issue/attribution, not guest loads or KVM integration.
++ */
++#include "qemu/osdep.h"
++#include "hw/femu/bbssd/ftl.c"
++
++int64_t qemu_clock_get_ns(QEMUClockType type)
++{
++    return 1000;
++}
++
++typedef struct Fixture {
++    struct ssd ssd;
++    struct ssd_channel channel;
++    struct nand_lun lun;
++    struct ppa map[8];
++    FemuNandStats stats;
++} Fixture;
++
++static void init(Fixture *f)
++{
++    memset(f, 0, sizeof(*f));
++    femu_nand_stats_init(&f->stats);
++    f->ssd.nand_stats = &f->stats;
++    f->ssd.ch = &f->channel;
++    f->channel.lun = &f->lun;
++    f->ssd.maptbl = f->map;
++    f->ssd.sp = (struct ssdparams) {
++        .secsz = 512, .secs_per_pg = 8, .pgs_per_blk = 8, .blks_per_pl = 1,
++        .pls_per_lun = 1, .luns_per_ch = 1, .nchs = 1, .tt_pgs = 8,
++        .pg_rd_lat = 40000, .pg_wr_lat = 200000, .blk_er_lat = 2000000,
++    };
++    for (int i = 0; i < 8; i++) {
++        f->map[i].g.pg = i;
++    }
++}
++
++static void test_issue_classification(void)
++{
++    Fixture f;
++    struct ppa ppa = { .ppa = 0 };
++    struct nand_cmd cmd = { .type = USER_IO, .cmd = NAND_READ, .stime = 1000 };
++    FemuNandSnapshot s;
++
++    init(&f);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        ssd_advance_status(&f.ssd, &ppa, &cmd, i);
++    }
++    cmd.cmd = NAND_WRITE;
++    ssd_advance_status(&f.ssd, &ppa, &cmd, FEMU_NAND_CXL_DEMAND_READ);
++    ssd_advance_status(&f.ssd, &ppa, &cmd, FEMU_NAND_CXL_WRITE_FETCH);
++    cmd.cmd = NAND_ERASE;
++    ssd_advance_status(&f.ssd, &ppa, &cmd, FEMU_NAND_GC);
++    s = femu_nand_stats_snapshot(&f.stats);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        g_assert_cmpuint(s.reads[i], ==, 1);
++    }
++    g_assert_cmpuint(s.cxl_read_unmapped_programs, ==, 1);
++    femu_nand_stats_destroy(&f.stats);
++}
++
++static void test_nvme_pages_and_unmapped(void)
++{
++    Fixture f;
++    NvmeRequest req = { .slba = 0, .nlb = 16, .stime = 1000 };
++    FemuNandSnapshot s;
++
++    init(&f);
++    g_assert_cmpuint(ssd_read(&f.ssd, &req), ==, 80000);
++    s = femu_nand_stats_snapshot(&f.stats);
++    g_assert_cmpuint(s.reads[FEMU_NAND_NVME_READ], ==, 2);
++    g_assert_cmpuint(s.reads[FEMU_NAND_CXL_DEMAND_READ], ==, 0);
++    f.map[0].ppa = UNMAPPED_PPA;
++    femu_nand_stats_reset(&f.stats);
++    ssd_read(&f.ssd, &req);
++    s = femu_nand_stats_snapshot(&f.stats);
++    g_assert_cmpuint(s.reads[FEMU_NAND_NVME_READ], ==, 1);
++    femu_nand_stats_destroy(&f.stats);
++}
++
++static void test_reset_preserves_model(void)
++{
++    Fixture f;
++    NvmeRequest req = { .slba = 0, .nlb = 8, .stime = 1000 };
++    struct ssd old_ssd;
++    struct nand_lun old_lun;
++    struct ppa old_map[8];
++
++    init(&f);
++    ssd_read(&f.ssd, &req);
++    f.ssd.dram_buffer.entry_cnt = 3;
++    f.ssd.dram_buffer.policy = FIFO;
++    f.ssd.dram_buffer.read_hit = 17; /* old counters are intentionally separate */
++    old_ssd = f.ssd;
++    old_lun = f.lun;
++    memcpy(old_map, f.map, sizeof(old_map));
++    femu_nand_stats_reset(&f.stats);
++    g_assert_cmpmem(&old_ssd, sizeof(old_ssd), &f.ssd, sizeof(f.ssd));
++    g_assert_cmpmem(&old_lun, sizeof(old_lun), &f.lun, sizeof(f.lun));
++    g_assert_cmpmem(old_map, sizeof(old_map), f.map, sizeof(f.map));
++    femu_nand_stats_destroy(&f.stats);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/nand-ftl/issue-classification", test_issue_classification);
++    g_test_add_func("/nand-ftl/nvme-page-units", test_nvme_pages_and_unmapped);
++    g_test_add_func("/nand-ftl/reset-preserves-model", test_reset_preserves_model);
++    return g_test_run();
++}
+diff --git a/CylonFEMU/tests/unit/test-femu-nand-stats.c b/CylonFEMU/tests/unit/test-femu-nand-stats.c
+new file mode 100644
+index 000000000..1e8dcdc4f
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-nand-stats.c
+@@ -0,0 +1,193 @@
++#include "qemu/osdep.h"
++#include "hw/femu/nand-stats.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qdict.h"
++#include "qapi/qmp/qjson.h"
++
++static void test_reset_snapshot(void)
++{
++    FemuNandStats stats;
++    FemuNandSnapshot first, second;
++
++    femu_nand_stats_init(&stats);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        femu_nand_stats_read(&stats, i);
++    }
++    femu_nand_stats_unmapped_program(&stats);
++    femu_nand_stats_prefetch_page(&stats, false);
++    femu_nand_stats_prefetch_page(&stats, true);
++    first = femu_nand_stats_snapshot(&stats);
++    second = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpmem(&first, sizeof(first), &second, sizeof(second));
++    femu_nand_stats_reset(&stats);
++    second = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpuint(second.generation, ==, 1);
++    g_assert_cmpuint(second.cxl_read_unmapped_programs, ==, 0);
++    g_assert_cmpuint(first.prefetch_new_pages, ==, 1);
++    g_assert_cmpuint(first.prefetch_resident_skips, ==, 1);
++    g_assert_cmpuint(second.prefetch_new_pages, ==, 0);
++    g_assert_cmpuint(second.prefetch_resident_skips, ==, 0);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        g_assert_cmpuint(first.reads[i], ==, 1);
++        g_assert_cmpuint(second.reads[i], ==, 0);
++    }
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    second = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpuint(second.reads[FEMU_NAND_CXL_DEMAND_READ], ==, 1);
++    femu_nand_stats_destroy(&stats);
++}
++
++static void test_json(void)
++{
++    FemuNandStats stats;
++    char *json;
++    QObject *obj;
++    QDict *dict;
++
++    femu_nand_stats_init(&stats);
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    femu_nand_stats_read(&stats, FEMU_NAND_GC);
++    femu_nand_stats_unmapped_program(&stats);
++    femu_nand_stats_prefetch_page(&stats, false);
++    femu_nand_stats_prefetch_page(&stats, true);
++    json = femu_nand_stats_json(&stats, 4096);
++    obj = qobject_from_json(json, &error_abort);
++    dict = qobject_to(QDict, obj);
++    g_assert_nonnull(dict);
++    g_assert_cmpstr(qdict_get_str(dict, "schema"), ==, "femu-nand-reads-v2");
++    g_assert_cmpint(qdict_get_int(dict, "total"), ==, 2);
++    g_assert_cmpint(qdict_get_int(dict, "cxl_demand_read"), ==, 1);
++    g_assert_cmpint(qdict_get_int(dict, "cxl_read_unmapped_programs"), ==, 1);
++    g_assert_cmpint(qdict_get_int(dict, "prefetch"), ==, 0);
++    g_assert_cmpint(qdict_get_int(dict, "prefetch_new_pages"), ==, 1);
++    g_assert_cmpint(qdict_get_int(dict, "prefetch_resident_skips"), ==, 1);
++    g_assert_cmpstr(qdict_get_str(dict, "prefetch_page_count_point"), ==, "cache_admission");
++    g_assert_cmpint(qdict_get_int(dict, "page_bytes"), ==, 4096);
++    qobject_unref(obj);
++    g_free(json);
++    femu_nand_stats_destroy(&stats);
++}
++
++static void *increment_thread(void *opaque)
++{
++    for (int i = 0; i < 10000; i++) {
++        femu_nand_stats_read(opaque, FEMU_NAND_CXL_DEMAND_READ);
++        femu_nand_stats_prefetch_page(opaque, i % 2 == 0);
++    }
++    return NULL;
++}
++
++static void test_concurrent(void)
++{
++    FemuNandStats stats;
++    QemuThread threads[4];
++    FemuNandSnapshot s;
++
++    femu_nand_stats_init(&stats);
++    for (int i = 0; i < 4; i++) {
++        qemu_thread_create(&threads[i], "nand-test", increment_thread, &stats,
++                           QEMU_THREAD_JOINABLE);
++    }
++    for (int i = 0; i < 200; i++) {
++        s = femu_nand_stats_snapshot(&stats);
++        g_assert_cmpuint(s.reads[FEMU_NAND_CXL_DEMAND_READ], <=, 40000);
++    }
++    for (int i = 0; i < 4; i++) {
++        qemu_thread_join(&threads[i]);
++    }
++    s = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpuint(s.reads[FEMU_NAND_CXL_DEMAND_READ], ==, 40000);
++    g_assert_cmpuint(s.prefetch_new_pages, ==, 20000);
++    g_assert_cmpuint(s.prefetch_resident_skips, ==, 20000);
++    /* Exercise reset racing with issue: attribution follows the mutex boundary. */
++    qemu_thread_create(&threads[0], "nand-test", increment_thread, &stats,
++                       QEMU_THREAD_JOINABLE);
++    for (int i = 0; i < 200; i++) {
++        femu_nand_stats_reset(&stats);
++    }
++    qemu_thread_join(&threads[0]);
++    s = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpuint(s.generation, ==, 200);
++    g_assert_cmpuint(s.reads[FEMU_NAND_CXL_DEMAND_READ], <=, 10000);
++    femu_nand_stats_reset(&stats);
++    s = femu_nand_stats_snapshot(&stats);
++    g_assert_cmpuint(s.reads[FEMU_NAND_CXL_DEMAND_READ], ==, 0);
++    g_assert_cmpuint(s.prefetch_new_pages, ==, 0);
++    g_assert_cmpuint(s.prefetch_resident_skips, ==, 0);
++    femu_nand_stats_destroy(&stats);
++}
++
++static void test_query_mmio(void)
++{
++    FemuNandStats stats;
++    FemuNandSnapshot latch = {0};
++    bool valid = false;
++    femu_nand_stats_init(&stats);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0, 8), ==, FEMU_QUERY_NAND_MAGIC);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 8, 8), ==, FEMU_QUERY_NAND_ABI);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, UINT64_MAX);
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    femu_nand_stats_read(&stats, FEMU_NAND_NVME_READ);
++    femu_nand_stats_unmapped_program(&stats);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 1);
++    femu_nand_stats_reset(&stats);
++    /* Reset after latching cannot tear a single snapshot across registers. */
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, 0);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x20, 8), ==, 2);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x28, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x30, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 2), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x11, 8), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x38, 8), ==, UINT64_MAX);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 0);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x18, 8), ==, 1);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 8), ==, 0);
++    g_assert_cmpuint(femu_nand_stats_snapshot(&stats).generation, ==, 1);
++    femu_nand_stats_destroy(&stats);
++}
++
++static uint64_t split_read(FemuNandStats *s, FemuNandSnapshot *l, bool *valid,
++                           uint64_t offset)
++{
++    uint64_t low = femu_query_nand_read(s, l, valid, offset, 4);
++    uint64_t high = femu_query_nand_read(s, l, valid, offset + 4, 4);
++    return low | (high << 32);
++}
++
++static void test_query_split_mmio(void)
++{
++    FemuNandStats stats;
++    FemuNandSnapshot latch = {0};
++    bool valid = false;
++    femu_nand_stats_init(&stats);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0), ==, FEMU_QUERY_NAND_MAGIC);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 8), ==, FEMU_QUERY_NAND_ABI);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x14, 4), ==, UINT32_MAX);
++    /* Exercise carry and reset between two bus fragments without billions
++     * of requests. This isolated unit fixture has no concurrent workers.
++     */
++    stats.value.reads[FEMU_NAND_CXL_DEMAND_READ] = UINT64_C(0x12345678ffffffff);
++    stats.value.generation = UINT64_C(0x2222222233333333);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x10, 4), ==, UINT32_MAX);
++    femu_nand_stats_read(&stats, FEMU_NAND_CXL_DEMAND_READ);
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x14, 4), ==, 0x12345678);
++    femu_nand_stats_reset(&stats);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x18), ==, UINT64_C(0x2222222233333333));
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x20), ==, UINT64_C(0x12345678ffffffff));
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x10), ==, 0);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x18), ==, UINT64_C(0x2222222233333334));
++    g_assert_cmpuint(femu_query_nand_read(&stats, &latch, &valid, 0x12, 4), ==, UINT64_MAX);
++    g_assert_cmpuint(split_read(&stats, &latch, &valid, 0x38), ==, UINT64_MAX);
++    femu_nand_stats_destroy(&stats);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/nand-stats/reset-snapshot", test_reset_snapshot);
++    g_test_add_func("/nand-stats/json", test_json);
++    g_test_add_func("/nand-stats/concurrent", test_concurrent);
++    g_test_add_func("/nand-stats/query-mmio", test_query_mmio);
++    g_test_add_func("/nand-stats/query-split-mmio", test_query_split_mmio);
++    return g_test_run();
++}
+diff --git a/CylonFEMU/tests/unit/test-femu-prefetch-counts.c b/CylonFEMU/tests/unit/test-femu-prefetch-counts.c
+new file mode 100644
+index 000000000..2bf40dfb0
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-prefetch-counts.c
+@@ -0,0 +1,318 @@
++/* Actual buffer/FIFO code with only NAND flush and SPTE operations stubbed.
++ * Next-N cache admissions are deliberately NOT model-issued NAND reads.
++ */
++#include "qemu/osdep.h"
++#include "hw/femu/bbssd/ftl.h"
++#include "hw/femu/kvm_ext.h"
++
++typedef struct Fixture {
++    struct ssd ssd;
++    SsdDramBackend backend;
++    FemuNandStats stats;
++    struct set set;
++} Fixture;
++
++int flush_pg(struct ssd *ssd, lpn_t lpn)
++{
++    return 0;
++}
++
++int femu_kvm_spte_set_mmio_flag(uint64_t gfn, uint64_t uaddr)
++{
++    return 0;
++}
++
++int femu_kvm_spte_clear_mmio_flag(uint64_t gfn, uint64_t uaddr)
++{
++    return 0;
++}
++
++static gint compare_entry(gconstpointer a, gconstpointer b)
++{
++    lpn_t left = ((const struct buffer_entry *)a)->lpn;
++    lpn_t right = ((const struct buffer_entry *)b)->lpn;
++
++    return (left > right) - (left < right);
++}
++
++static void fixture_init(Fixture *f, uint64_t capacity)
++{
++    struct buffer *b;
++
++    memset(f, 0, sizeof(*f));
++    femu_nand_stats_init(&f->stats);
++    f->ssd.nand_stats = &f->stats;
++    f->ssd.sp.tt_pgs = 64;
++    b = &f->ssd.dram_buffer;
++    b->ssd = &f->ssd;
++    b->ssdbackend = &f->backend;
++    b->size = capacity;
++    b->way = WAY_FULL;
++    b->policy = FIFO;
++    b->stride = 1;
++    b->set_mask = 1;
++    b->sets = &f->set;
++    b->tree = g_tree_new(compare_entry);
++    b->ghost_tree = g_tree_new(compare_entry);
++    b->ops.insert_entry = fifo_insert_entry;
++    b->ops.evict_victim = fifo_evict_victim;
++    QTAILQ_INIT(&f->set.queue);
++}
++
++static gboolean free_ghost(gpointer key, gpointer value, gpointer opaque)
++{
++    g_free(value);
++    return false;
++}
++
++static void fixture_destroy(Fixture *f)
++{
++    struct buffer *b = &f->ssd.dram_buffer;
++    struct buffer_entry *entry;
++
++    /* Do not use the upstream buffer_clear(), which creates a new tree. */
++    while ((entry = QTAILQ_FIRST(&f->set.queue))) {
++        QTAILQ_REMOVE(&f->set.queue, entry, b_entry);
++        g_tree_remove(b->tree, entry);
++        g_free(entry);
++    }
++    g_assert_cmpint(g_tree_nnodes(b->tree), ==, 0);
++    g_tree_destroy(b->tree);
++    g_tree_foreach(b->ghost_tree, free_ghost, NULL);
++    g_tree_destroy(b->ghost_tree);
++    femu_nand_stats_destroy(&f->stats);
++}
++
++static void access_page(Fixture *f, lpn_t lpn, int prefetch)
++{
++    struct buffer *b = &f->ssd.dram_buffer;
++    struct buffer_entry *entry = buffer_lookup_entry(b, lpn);
++
++    if (!entry) {
++        entry = buffer_entry_init(b, lpn);
++    }
++    g_assert_nonnull(entry);
++    buffer_insert_entry(b, entry, prefetch);
++    if (b->size == 0) {
++        /* Disabled caches do not take ownership of the caller's entry. */
++        g_free(entry);
++    }
++}
++
++static void assert_counts(Fixture *f, uint64_t new_pages, uint64_t skips)
++{
++    FemuNandSnapshot s = femu_nand_stats_snapshot(&f->stats);
++
++    g_assert_cmpuint(s.prefetch_new_pages, ==, new_pages);
++    g_assert_cmpuint(s.prefetch_resident_skips, ==, skips);
++    for (int i = 0; i < FEMU_NAND_ORIGIN_COUNT; i++) {
++        g_assert_cmpuint(s.reads[i], ==, 0);
++    }
++    g_assert_cmpuint(s.cxl_read_unmapped_programs, ==, 0);
++}
++
++static void assert_order(Fixture *f, const lpn_t *expected, size_t count)
++{
++    struct buffer_entry *entry;
++    size_t seen = 0;
++
++    QTAILQ_FOREACH(entry, &f->set.queue, b_entry) {
++        g_assert_cmpuint(seen, <, count);
++        g_assert_cmpuint(entry->lpn, ==, expected[seen]);
++        seen++;
++    }
++    g_assert_cmpuint(seen, ==, count);
++    g_assert_cmpuint(f->ssd.dram_buffer.entry_cnt, ==, count);
++    g_assert_cmpint(g_tree_nnodes(f->ssd.dram_buffer.tree), ==, count);
++}
++
++static void test_partial_and_all_resident(void)
++{
++    Fixture f;
++    const lpn_t expected[] = { 2, 4, 0, 1, 3 };
++
++    fixture_init(&f, 16);
++    f.ssd.dram_buffer.degree = 4;
++    access_page(&f, 2, INSERT_NO_PREFETCH);
++    access_page(&f, 4, INSERT_NO_PREFETCH);
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 2, 2);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 2, 6);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++    fixture_destroy(&f);
++}
++
++static void test_disabled_and_no_prefetch(void)
++{
++    Fixture f;
++
++    fixture_init(&f, 8);
++    f.ssd.dram_buffer.degree = 0;
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 0, 0);
++    f.ssd.dram_buffer.degree = 3;
++    access_page(&f, 4, INSERT_NO_PREFETCH);
++    assert_counts(&f, 0, 0);
++    fixture_destroy(&f);
++
++    fixture_init(&f, 0);
++    f.ssd.dram_buffer.degree = 3;
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 0, 0);
++    g_assert_cmpuint(f.ssd.dram_buffer.entry_cnt, ==, 0);
++    fixture_destroy(&f);
++}
++
++static void test_end_of_device(void)
++{
++    Fixture f;
++    const lpn_t expected[] = { 2, 3 };
++
++    fixture_init(&f, 8);
++    f.ssd.sp.tt_pgs = 4;
++    f.ssd.dram_buffer.degree = 4;
++    access_page(&f, 2, INSERT_PREFETCH);
++    assert_counts(&f, 1, 0);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++    g_assert_null(buffer_lookup_entry(&f.ssd.dram_buffer, 4));
++    fixture_destroy(&f);
++}
++
++static void test_readmission_is_an_event(void)
++{
++    Fixture f;
++    const lpn_t expected[] = { 0, 1 };
++
++    fixture_init(&f, 2);
++    f.ssd.dram_buffer.degree = 1;
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 1, 0);
++    access_page(&f, 2, INSERT_NO_PREFETCH);
++    access_page(&f, 3, INSERT_NO_PREFETCH);
++    g_assert_null(buffer_lookup_entry(&f.ssd.dram_buffer, 1));
++
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 2, 0);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++    fixture_destroy(&f);
++}
++
++static void test_residency_is_checked_per_candidate(void)
++{
++    Fixture f;
++    const lpn_t expected[] = { 0, 1, 2 };
++
++    fixture_init(&f, 3);
++    f.ssd.dram_buffer.degree = 2;
++    access_page(&f, 1, INSERT_NO_PREFETCH);
++    access_page(&f, 2, INSERT_NO_PREFETCH);
++    access_page(&f, 9, INSERT_NO_PREFETCH);
++    /* Demand 0 evicts 1. Admission of candidate 1 then evicts candidate 2. */
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 2, 0);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++    fixture_destroy(&f);
++}
++
++static void test_reset_preserves_cache_and_fifo(void)
++{
++    Fixture f;
++    struct buffer_entry *head;
++    FemuNandSnapshot s;
++    const lpn_t before[] = { 0, 1, 2 };
++    const lpn_t after[] = { 1, 2, 3, 4 };
++
++    fixture_init(&f, 4);
++    f.ssd.dram_buffer.degree = 2;
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 2, 0);
++    head = QTAILQ_FIRST(&f.set.queue);
++
++    femu_nand_stats_reset(&f.stats);
++    assert_counts(&f, 0, 0);
++    s = femu_nand_stats_snapshot(&f.stats);
++    g_assert_cmpuint(s.generation, ==, 1);
++    g_assert_true(QTAILQ_FIRST(&f.set.queue) == head);
++    assert_order(&f, before, G_N_ELEMENTS(before));
++
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 0, 2);
++    assert_order(&f, before, G_N_ELEMENTS(before));
++    access_page(&f, 3, INSERT_NO_PREFETCH);
++    access_page(&f, 4, INSERT_NO_PREFETCH);
++    g_assert_null(buffer_lookup_entry(&f.ssd.dram_buffer, 0));
++    assert_order(&f, after, G_N_ELEMENTS(after));
++    fixture_destroy(&f);
++}
++
++static struct buffer_entry *rejected_entry;
++
++static int reject_candidate_one(struct buffer *b, struct buffer_entry *entry)
++{
++    if (entry->lpn == 1) {
++        g_assert_null(rejected_entry);
++        rejected_entry = entry;
++        return -1;
++    }
++    return fifo_insert_entry(b, entry);
++}
++
++static void test_failed_insert_is_not_counted(void)
++{
++    Fixture f;
++    const lpn_t expected[] = { 0, 2 };
++
++    fixture_init(&f, 8);
++    f.ssd.dram_buffer.degree = 2;
++    f.ssd.dram_buffer.ops.insert_entry = reject_candidate_one;
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 1, 0);
++    assert_order(&f, expected, G_N_ELEMENTS(expected));
++    g_assert_null(buffer_lookup_entry(&f.ssd.dram_buffer, 1));
++    g_assert_nonnull(rejected_entry);
++    g_free(rejected_entry);
++    rejected_entry = NULL;
++    fixture_destroy(&f);
++}
++
++static void test_ghost_metadata_is_not_resident(void)
++{
++    Fixture f;
++    struct buffer_entry *ghost;
++
++    fixture_init(&f, 8);
++    f.ssd.dram_buffer.degree = 1;
++    ghost = g_new0(struct buffer_entry, 1);
++    ghost->lpn = 1;
++    g_tree_insert(f.ssd.dram_buffer.ghost_tree, ghost, ghost);
++    g_assert_null(buffer_lookup_entry(&f.ssd.dram_buffer, 1));
++    /* Test the common lookup classification with FIFO, not S3FIFO eviction. */
++    access_page(&f, 0, INSERT_PREFETCH);
++    assert_counts(&f, 1, 0);
++    g_assert_nonnull(buffer_lookup_entry(&f.ssd.dram_buffer, 1));
++    fixture_destroy(&f);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/prefetch-counts/partial-all-resident",
++                    test_partial_and_all_resident);
++    g_test_add_func("/prefetch-counts/disabled-no-prefetch",
++                    test_disabled_and_no_prefetch);
++    g_test_add_func("/prefetch-counts/end-of-device", test_end_of_device);
++    g_test_add_func("/prefetch-counts/readmission-event",
++                    test_readmission_is_an_event);
++    g_test_add_func("/prefetch-counts/per-candidate-residency",
++                    test_residency_is_checked_per_candidate);
++    g_test_add_func("/prefetch-counts/reset-preserves-fifo",
++                    test_reset_preserves_cache_and_fifo);
++    g_test_add_func("/prefetch-counts/failed-insert",
++                    test_failed_insert_is_not_counted);
++    g_test_add_func("/prefetch-counts/ghost-not-resident",
++                    test_ghost_metadata_is_not_resident);
++    return g_test_run();
++}
