@@ -1,0 +1,9 @@
+# Publication is source-only. Original firmware/test fixtures remain tracked.
+**/build-reproduce/
+**/__pycache__/
+**/certs/signing_key.pem
+**/qemu-system-x86_64
+*.qcow2
+*.vmdk
+/boot/
+/lib/modules/

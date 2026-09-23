@@ -1,0 +1,24 @@
+{
+  "source_archive": "/home/ohdh95/final_work/Cylon_kernel",
+  "snapshot_created_utc": "2026-09-23T07:38:48.896734+00:00",
+  "publication_format": "independent source snapshot, not full upstream history",
+  "components": {
+    "Cylon_kernel": {
+      "release": "6.4.6-cylon-dualslot-fix",
+      "base_commit": "4c5e196c09676db18114f4d09509b290c7385978",
+      "patch": "patches/dualslot-lifetime-fix.patch",
+      "patch_applied_to_exported_source": true,
+      "original_kernel_and_boot_unchanged": true
+    }
+  },
+  "excluded_from_github": [
+    "/README.md",
+    ".git",
+    "signing_key.pem",
+    "/boot",
+    "/lib",
+    "/build-records/System.map"
+  ],
+  "binaries_only_in_local_archive": true,
+  "rebuild_and_boot_validation_during_publication": false
+}

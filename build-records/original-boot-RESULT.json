@@ -1,0 +1,17 @@
+{
+  "status": "candidate-boot-confirmed-awaiting-user-host-preparation",
+  "checked_kst": "2026-09-11T17:23:09+09:00",
+  "kernel": "6.4.6-cylon-dualslot-fix",
+  "boot_id": "e39005a3-4add-403e-9a30-b2b3280bf502",
+  "taint": 8196,
+  "cmdline": "BOOT_IMAGE=/vmlinuz-6.4.6-cylon-dualslot-fix root=/dev/mapper/ubuntu--vg-ubuntu--lv ro ibt=off memmap=96G$0x0000006880000000 memmap=512G$0x0000008080000000 memhp_default_state=online_movable",
+  "user_kvm_rw": true,
+  "user_devmem_rw": false,
+  "qemu_running": false,
+  "tmux_server_running": false,
+  "host_kernel_journal_access": "denied to current user; not yet checked",
+  "current_boot_srat_iomem_evidence": "pending sudo",
+  "qemu_cap_sys_rawio_preserved": true,
+  "live_vm_teardown_tested": false,
+  "experiment_04_resumed": false
+}

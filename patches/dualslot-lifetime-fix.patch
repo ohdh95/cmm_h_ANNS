@@ -1,0 +1,708 @@
+diff --git a/CylonLinux/arch/x86/kvm/mmu/mmu.c b/CylonLinux/arch/x86/kvm/mmu/mmu.c
+index 2d697aebe..10dfcb16f 100644
+--- a/CylonLinux/arch/x86/kvm/mmu/mmu.c
++++ b/CylonLinux/arch/x86/kvm/mmu/mmu.c
+@@ -3171,6 +3171,10 @@ int kvm_mmu_max_mapping_level(struct kvm *kvm,
+ 	struct kvm_lpage_info *linfo;
+ 	int host_level;
+ 
++	/* The linear-SPT userspace ABI has one entry per 4K data page. */
++	if (slot->flags & KVM_MEMSLOT_DUAL_MODE)
++		return PG_LEVEL_4K;
++
+ 	max_level = min(max_level, max_huge_page_level);
+ 	for ( ; max_level > PG_LEVEL_4K; max_level--) {
+ 		linfo = lpage_info_slot(gfn, slot, max_level);
+@@ -7386,104 +7390,7 @@ int kvm_arch_vcpu_ioctl_set_spte_flag(struct kvm_vcpu *vcpu, struct kvm_set_spte
+ #include <linux/uaccess.h>
+ #include <linux/sched.h>
+ 
+-#define MAX_CONT_ALLOC_SZ (1<< (MAX_ORDER + PAGE_SHIFT))
+-
+ int kvm_arch_vm_ioctl_get_linear_spt(struct kvm *kvm, struct kvm_memslot_get_linear_spt *data)
+ {
+-	u64 gfn = data->gfn;
+-	struct kvm_memory_slot *slot = NULL;
+-	struct mm_struct *mm = current->mm;
+-	u64 size;
+-	int idx;
+-	struct kvm_memslot_get_linear_spt *info = NULL;
+-	
+-	// printk("\tgfn to memslot gfn: 0x%llx\n", gfn);
+-	slot = gfn_to_memslot(kvm, gfn);
+-	if (!slot) {
+-		printk("%s NULL slot\n", __func__);
+-		return -EINVAL;
+-	}
+-	info = (struct kvm_memslot_get_linear_spt*)slot->aux;
+-
+-	size = ((slot->npages * sizeof(u64*)));
+-    
+-	// printk("\tsize: 0x%llx \n",size);
+-    idx = 0;
+-    while (size > 0) {
+-        u64 sz = (size > MAX_CONT_ALLOC_SZ)? MAX_CONT_ALLOC_SZ:size;
+-		unsigned long uaddr = (u64)data->spt_list[idx].spt;
+-		struct vm_area_struct *vma = find_vma(mm, uaddr);
+-		// vma->vm_flags |= ~VM_IO;
+-		// vma->vm_flags |= ~VM_PFNMAP;
+-		unsigned long pfn = virt_to_phys(info->spt_list[idx].spt) >> PAGE_SHIFT;
+-
+-		
+-		// vm_flags_clear(vma, VM_PFNMAP);
+-		
+-		data->spt_list[idx].npages = info->spt_list[idx].npages;
+-		data->spt_list[idx].offset = info->spt_list[idx].offset;
+-		
+-		// printk("idx: %d, uaddr: 0x%lx, vma->vm_start: 0x%lx, pfn: 0x%lx\n",idx, uaddr, vma?vma->vm_start:0, pfn);
+-		// printk("\t0x%llx 0x%llx 0x%llx 0x%llx\n", (u64)info->spt_list[idx].spt[0], (u64)info->spt_list[idx].spt[1], (u64)info->spt_list[idx].spt[2], (u64)info->spt_list[idx].spt[3]);
+-        if (!vma) {
+-            printk("find vma failed %d!\n", idx);
+-            return -EINVAL;
+-        }
+-
+-		if (uaddr) {
+-			remap_pfn_range(vma, vma->vm_start, pfn, sz, vma->vm_page_prot);
+-		}
+-			
+-        size -= sz;
+-        idx++;
+-    }
+-
+-	data->n = idx;
+-
+-	/* Clear vma flags for backend memory */
+-	// if (data->backend_ptr != NULL) {
+-	// 	struct vm_area_struct *vma = find_vma(mm, (u64)data->backend_ptr);
+-	// 	struct page* page;
+-	// 	unsigned long uaddr, pfn;
+-	// 	int r;
+-	// 	if (vma != NULL) {
+-			
+-	// 		unmap_mapping_range(vma->vm_file->f_mapping, vma->vm_start, vma->vm_end - vma->vm_start, 1);
+-	// 		printk("Clear vma flags. buffer addr: 0x%llx\n", (u64)data->backend_ptr);
+-	// 		vm_flags_clear(vma, VM_IO | VM_PFNMAP);
+-	// 		vm_flags_set(vma, VM_MIXEDMAP);
+-			
+-
+-			
+-	// 		for (uaddr = vma->vm_start; uaddr < vma->vm_end; uaddr += PAGE_SIZE) {
+-	// 			pfn = vma->vm_pgoff + ((uaddr - vma->vm_start) >> PAGE_SHIFT);
+-	// 			if (!pfn_valid(pfn)) {
+-	// 				pr_err("Invalid PFN at 0x%lx\n", uaddr);
+-	// 				return -EINVAL;
+-	// 			}
+-
+-	// 			page = pfn_to_page(pfn);
+-	// 			if (page == NULL) {
+-	// 				pr_err("pfn_to_page failed at 0x%lx\n", uaddr);
+-	// 				return -EFAULT;
+-	// 			}
+-
+-				
+-	// 			r = vm_insert_page(vma, uaddr, page);
+-	// 			if (r) {
+-	// 				pr_err("vm_insert_page failed (%d) at 0x%lx (pfn:0x%lx)\n", r, uaddr, pfn);
+-					
+-	// 				r = vmf_insert_pfn(vma, uaddr, pfn);
+-	// 				if (r) {
+-	// 					pr_err("vm_insert_pfn failed (%d) at 0x%lx (pfn:0x%lx)\n", r, uaddr, pfn);
+-	// 					// return -EFAULT;
+-	// 					continue;
+-	// 				}
+-	// 				return -EFAULT;
+-	// 			}		
+-	// 		}
+-	// 	}
+-	// }
+-
+-	return 0;
+-}
+\ No newline at end of file
++	return dualslot_map_linear_spt(kvm, data);
++}
+diff --git a/CylonLinux/arch/x86/kvm/mmu/tdp_mmu.c b/CylonLinux/arch/x86/kvm/mmu/tdp_mmu.c
+index ca4f4f57d..be8450afe 100644
+--- a/CylonLinux/arch/x86/kvm/mmu/tdp_mmu.c
++++ b/CylonLinux/arch/x86/kvm/mmu/tdp_mmu.c
+@@ -4,6 +4,8 @@
+ 
+ #include <linux/kvm_ext.h>
+ #include <linux/kvm_host.h>
++#include <linux/kref.h>
++#include <linux/shmem_fs.h>
+ 
+ #include "mmu.h"
+ #include "mmu_internal.h"
+@@ -15,6 +17,32 @@
+ #include <asm/cmpxchg.h>
+ #include <trace/events/kvm.h>
+ 
++/*
++ * The linear leaf tables are shared with userspace, not allocated by the TDP
++ * MMU.  Each physical table page has ONE persistent header.  Memslot, userspace
++ * VMA and installed parent-SPTE references independently pin the pool.
++ */
++struct kvm_dual_spt;
++
++struct kvm_dual_leaf {
++	struct kvm_mmu_page sp;
++	struct kvm_dual_spt *pool;
++	spinlock_t lock;
++	bool initialized;
++};
++
++struct kvm_dual_spt {
++	struct kvm_memslot_get_linear_spt info;
++	struct kvm_dual_leaf *leaves;
++	unsigned long nr_leaves;
++	struct kref refs;
++	struct rcu_head rcu;
++	struct work_struct free_work;
++};
++
++static void dualslot_put_pool(struct kvm_dual_spt *pool);
++static struct kvm_dual_leaf *dualslot_leaf(struct kvm_memory_slot *slot,
++					gfn_t gfn);
+ 
+ /* Initializes the TDP MMU for the VM, if enabled. */
+ int kvm_mmu_init_tdp_mmu(struct kvm *kvm)
+@@ -71,8 +99,10 @@ void kvm_mmu_uninit_tdp_mmu(struct kvm *kvm)
+ 
+ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
+ {
+-	if (!sp->role.dual_mode)
+-		free_page((unsigned long)sp->spt);
++	/* Pool headers must never reach the ordinary slab/page free path. */
++	if (WARN_ON_ONCE(sp->role.dual_mode))
++		return;
++	free_page((unsigned long)sp->spt);
+ 	kmem_cache_free(mmu_page_header_cache, sp);
+ }
+ 
+@@ -316,12 +346,17 @@ static void handle_changed_spte(struct kvm *kvm, int as_id, gfn_t gfn,
+ 
+ static void tdp_account_mmu_page(struct kvm *kvm, struct kvm_mmu_page *sp)
+ {
++	/* Slot-owned pages are accounted once at pool allocation, not per root. */
++	if (sp->role.dual_mode)
++		return;
+ 	kvm_account_pgtable_pages((void *)sp->spt, +1);
+ 	atomic64_inc(&kvm->arch.tdp_mmu_pages);
+ }
+ 
+ static void tdp_unaccount_mmu_page(struct kvm *kvm, struct kvm_mmu_page *sp)
+ {
++	if (WARN_ON_ONCE(sp->role.dual_mode))
++		return;
+ 	kvm_account_pgtable_pages((void *)sp->spt, -1);
+ 	atomic64_dec(&kvm->arch.tdp_mmu_pages);
+ }
+@@ -379,6 +414,19 @@ static void handle_removed_pt(struct kvm *kvm, tdp_ptep_t pt, bool shared)
+ 	gfn_t base_gfn = sp->gfn;
+ 	int i;
+ 
++	if (sp->role.dual_mode) {
++		struct kvm_dual_leaf *leaf = container_of(sp, struct kvm_dual_leaf, sp);
++
++		/*
++		 * Drop this parent's ownership only.  Another root and the Cylon
++		 * device can still use the SAME leaf entries.  Do not clear their
++		 * SPTEs, unaccount a borrowed page, or enqueue its header for free.
++		 * The last pool reference defers actual destruction through RCU.
++		 */
++		dualslot_put_pool(leaf->pool);
++		return;
++	}
++
+ 	trace_kvm_mmu_prepare_zap_page(sp);
+ 
+ 	tdp_mmu_unlink_sp(kvm, sp, shared);
+@@ -816,6 +864,10 @@ bool kvm_tdp_mmu_zap_sp(struct kvm *kvm, struct kvm_mmu_page *sp)
+ {
+ 	u64 old_spte;
+ 
++	/* Borrowed 4K leaf tables are never NX huge-page recovery candidates. */
++	if (sp->role.dual_mode)
++		return false;
++
+ 	/*
+ 	 * This helper intentionally doesn't allow zapping a root shadow page,
+ 	 * which doesn't have a parent page table and thus no associated entry.
+@@ -1064,6 +1116,44 @@ static int tdp_mmu_link_sp(struct kvm *kvm, struct tdp_iter *iter,
+ static int tdp_mmu_split_huge_page(struct kvm *kvm, struct tdp_iter *iter,
+ 				   struct kvm_mmu_page *sp, bool shared);
+ 
++static int tdp_mmu_link_dual_sp(struct kvm *kvm, struct kvm_memory_slot *slot,
++				struct tdp_iter *iter)
++{
++	struct kvm_dual_leaf *leaf = dualslot_leaf(slot, iter->gfn);
++	struct kvm_mmu_page *parent;
++	union kvm_mmu_page_role role;
++	int ret;
++
++	if (!leaf || iter->level != PG_LEVEL_2M ||
++	    is_shadow_present_pte(iter->old_spte))
++		return -EINVAL;
++
++	parent = sptep_to_sp(rcu_dereference(iter->sptep));
++	role = parent->role;
++	role.level = PG_LEVEL_4K;
++	role.dual_mode = true;
++
++	/* Serialize header publication, NOT demand loads or FTL execution. */
++	spin_lock(&leaf->lock);
++	if (!leaf->initialized) {
++		tdp_mmu_init_sp(&leaf->sp, NULL, iter->gfn, role);
++		leaf->initialized = true;
++	} else if (leaf->sp.role.word != role.word) {
++		/* The userspace ABI supplies only one table per GFN/ASID. */
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	/* Pin before publication: zap can see the parent as soon as CAS wins. */
++	kref_get(&leaf->pool->refs);
++	ret = tdp_mmu_link_sp(kvm, iter, &leaf->sp, true);
++	if (ret)
++		dualslot_put_pool(leaf->pool);
++out:
++	spin_unlock(&leaf->lock);
++	return ret;
++}
++
+ /*
+  * Handle a TDP page fault (NPT/EPT violation/misconfiguration) by installing
+  * page tables and SPTEs to translate the faulting guest physical address.
+@@ -1113,24 +1203,13 @@ int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
+ 		if (fault->slot != NULL
+ 				&& fault->slot->flags & KVM_MEMSLOT_DUAL_MODE
+ 				&& iter.level == fault->goal_level+1) {
+-			sp = kvm_mmu_memory_cache_alloc(&vcpu->arch.mmu_page_header_cache);
+-			sp->spt = (u64*)dualslot_get_leaf_spt(fault->slot, iter.gfn);
+-
+-			if (!sp || !sp->spt) {
+-				printk("dual mode invalid sp");
+-				ret = -EINVAL;
++			r = tdp_mmu_link_dual_sp(kvm, fault->slot, &iter);
++			if (r) {
++				if (r != -EBUSY)
++					ret = r;
+ 				goto retry;
+ 			}
+-
+-			// parent_sp = sptep_to_sp(rcu_dereference(iter.sptep));
+-			// role = parent_sp->role;
+-			// role.level--;
+-			// role.direct = true;
+-			// role.dual_mode = true;
+-
+-			// tdp_mmu_init_sp(sp, iter.sptep, iter.gfn, role);
+-			
+-			tdp_mmu_init_child_sp(sp, &iter);
++			continue;
+ 		}
+ 		else {
+ 			sp = tdp_mmu_alloc_sp(vcpu);
+@@ -1919,81 +1998,244 @@ int kvm_arch_vm_ioctl_set_spte_flag(struct kvm *kvm, struct kvm_set_spte_flag *d
+ 	return 0;
+ }
+ 
+-#define MAX_CONT_ALLOC_SZ (1<< (MAX_ORDER + PAGE_SHIFT))
++#define MAX_CONT_ALLOC_SZ (1UL << (MAX_ORDER + PAGE_SHIFT))
+ 
+-int dualslot_create_leaf_spt_cont(struct kvm_memory_slot *slot)
+-{	
+-	struct kvm_memslot_get_linear_spt *info;
+-	u64 size;
+-	int idx, npg_offset = 0;
+-	
+-	printk("%s\n",__func__);
+-	slot->aux = (void*)__get_free_pages(GFP_KERNEL|__GFP_ZERO, 0);
+-	if (!slot->aux) {
+-		pr_err("alloc memory for dualslot_info failed\n");
+-		// printk("alloc memory for dualslot_info failed\n");
+-		return -ENOMEM;
+-	}
++static void dualslot_free_pool_work(struct work_struct *work)
++{
++	struct kvm_dual_spt *pool = container_of(work, struct kvm_dual_spt, free_work);
++	int i, j;
+ 
+-	info = (struct kvm_memslot_get_linear_spt*)slot->aux;
++	for (i = 0; i < pool->info.n; i++) {
++		struct kvm_memslot_linear_spt *chunk = &pool->info.spt_list[i];
+ 
+-	size = ((slot->npages * sizeof(u64*)));
+-	
+-	// printk("alloc size: 0x%llx, order: %d", leaf_spt_alloc_size, order);
+-	
+-	idx = 0;
+-	while (size > 0 && idx < BASE_LEAF_SPT_SZ) {
+-		u64 sz = (size > MAX_CONT_ALLOC_SZ)? MAX_CONT_ALLOC_SZ:size;
+-		int npages = sz >> PAGE_SHIFT;
+-		int o = get_order(sz);
+-		
+-		info->spt_list[idx].spt = (u64*)__get_free_pages(GFP_KERNEL|__GFP_ZERO, o);
+-		if (!info->spt_list[idx].spt) {
+-			printk("alloc memory for spte failed\n");
+-			// pr_err("alloc memory for spte failed\n");
+-			return -ENOMEM;
+-		}
+-		
+-		info->spt_list[idx].npages = npages;
+-		info->spt_list[idx].offset = npg_offset;
+-		// printk("i: %d, npgs: 0x%x, off: 0x%x\n", idx, npages, npg_offset);
++		kvm_account_pgtable_pages(chunk->spt, -chunk->npages);
++		for (j = 0; j < chunk->npages; j++) {
++			struct page *page = virt_to_page((char *)chunk->spt + j * PAGE_SIZE);
+ 
+-		size -= sz;
+-		npg_offset += npages;
+-		idx++;
++			set_page_private(page, 0);
++			__free_page(page);
++		}
+ 	}
+-	
+-	info->n = idx;
++	kvfree(pool->leaves);
++	kfree(pool);
++}
+ 
+-	return 0;
++static void dualslot_free_pool_rcu(struct rcu_head *rcu)
++{
++	struct kvm_dual_spt *pool = container_of(rcu, struct kvm_dual_spt, rcu);
++
++	/* kvfree() may sleep; leave the RCU callback before freeing the array. */
++	schedule_work(&pool->free_work);
+ }
+ 
++static void dualslot_release_pool(struct kref *ref)
++{
++	struct kvm_dual_spt *pool = container_of(ref, struct kvm_dual_spt, refs);
+ 
+-int dualslot_destroy_leaf_spt_cont(struct kvm_memory_slot *slot)
++	call_rcu(&pool->rcu, dualslot_free_pool_rcu);
++}
++
++static void dualslot_put_pool(struct kvm_dual_spt *pool)
++{
++	kref_put(&pool->refs, dualslot_release_pool);
++}
++
++int dualslot_create_leaf_spt_cont(struct kvm_memory_slot *slot)
+ {
+-	struct kvm_memslot_get_linear_spt *info = (struct kvm_memslot_get_linear_spt*)slot->aux;
+-	printk("dualslot_destroy_leaf_spt_cont\n");
++	struct kvm_dual_spt *pool;
++	unsigned long remaining, offset = 0;
++	int i;
++
++	if (slot->aux || !slot->npages || ((slot->base_gfn | slot->npages) & 511))
++		return -EINVAL;
++	remaining = slot->npages / 512;
++	if (remaining > ARRAY_SIZE(pool->info.spt_list) * (MAX_CONT_ALLOC_SZ / PAGE_SIZE))
++		return -E2BIG;
+ 
+-	for (int i = 0; i < info->n; i++) {
+-		free_pages((unsigned long)info->spt_list[i].spt, get_order(info->spt_list[i].npages << PAGE_SHIFT));
++	pool = kzalloc(sizeof(*pool), GFP_KERNEL_ACCOUNT);
++	if (!pool)
++		return -ENOMEM;
++	kref_init(&pool->refs); /* the published memslot (or allocation cleanup) */
++	INIT_WORK(&pool->free_work, dualslot_free_pool_work);
++	pool->nr_leaves = remaining;
++	pool->info.gfn = slot->base_gfn;
++	pool->leaves = kvcalloc(remaining, sizeof(*pool->leaves), GFP_KERNEL_ACCOUNT);
++	if (!pool->leaves)
++		goto nomem;
++
++	while (remaining) {
++		struct kvm_memslot_linear_spt *chunk = &pool->info.spt_list[pool->info.n];
++		unsigned long pages = min(remaining, MAX_CONT_ALLOC_SZ / PAGE_SIZE);
++		unsigned int order = get_order(pages * PAGE_SIZE);
++		struct page *first = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, order);
++
++		if (!first)
++			goto nomem;
++		/*
++		 * Keep the ABI's physically contiguous chunks, but give EVERY
++		 * leaf its own valid page refcount/memcg state.  In particular,
++		 * never free an unsplit high-order allocation one leaf at a time.
++		 * Do not use __GFP_COMP: page_private on a compound tail overlaps
++		 * compound-page metadata.
++		 */
++		split_page(first, order);
++		for (i = pages; i < (1U << order); i++)
++			__free_page(first + i);
++		chunk->spt = page_address(first);
++		chunk->npages = pages;
++		chunk->offset = offset;
++		kvm_account_pgtable_pages(chunk->spt, pages);
++		pool->info.n++;
++
++		for (i = 0; i < pages; i++) {
++			struct kvm_dual_leaf *leaf = &pool->leaves[offset + i];
++
++			leaf->pool = pool;
++			spin_lock_init(&leaf->lock);
++			leaf->sp.spt = page_address(first + i);
++			leaf->sp.gfn = slot->base_gfn + (offset + i) * 512;
++			leaf->sp.role.level = PG_LEVEL_4K;
++			leaf->sp.role.dual_mode = true;
++			set_page_private(first + i, (unsigned long)&leaf->sp);
++		}
++		offset += pages;
++		remaining -= pages;
+ 	}
++	/* All headers/pages are initialized before the slot becomes reachable. */
++	slot->aux = pool;
++	return 0;
++nomem:
++	dualslot_put_pool(pool);
++	return -ENOMEM;
++}
++
++int dualslot_destroy_leaf_spt_cont(struct kvm_memory_slot *slot)
++{
++	struct kvm_dual_spt *pool = slot->aux;
+ 
+-	free_pages((unsigned long)slot->aux, 0);
++	slot->aux = NULL;
++	if (pool)
++		dualslot_put_pool(pool);
+ 	return 0;
+ }
+ 
+-static inline int dualslot_get_leaf_spt_idx(gfn_t lpn)
++static struct kvm_dual_leaf *dualslot_leaf(struct kvm_memory_slot *slot, gfn_t gfn)
+ {
+-	return (lpn * sizeof(u64*)) >> (MAX_ORDER + PAGE_SHIFT);
++	struct kvm_dual_spt *pool = slot->aux;
++	unsigned long index;
++
++	if (!pool || gfn < slot->base_gfn || gfn - slot->base_gfn >= slot->npages)
++		return NULL;
++	index = (gfn - slot->base_gfn) / 512;
++	if (index >= pool->nr_leaves)
++		return NULL;
++	return &pool->leaves[index];
+ }
+ 
+ u64 *dualslot_get_leaf_spt(struct kvm_memory_slot *slot, gfn_t gfn)
+ {
+-	struct kvm_memslot_get_linear_spt *info = (struct kvm_memslot_get_linear_spt*)slot->aux;
++	struct kvm_dual_leaf *leaf = dualslot_leaf(slot, gfn);
++
++	return leaf ? leaf->sp.spt + ((gfn - slot->base_gfn) & 511) : NULL;
++}
++
++static void dualslot_vma_open(struct vm_area_struct *vma)
++{
++	struct kvm_dual_spt *pool = vma->vm_private_data;
+ 
+-	gfn_t lpn = gfn - slot->base_gfn;
+-	int i = dualslot_get_leaf_spt_idx(lpn);
+-	gfn_t off = lpn - info->spt_list[i].offset*512;
+-	// printk("gfn: 0x%llx, lpn: 0x%llx, i: %d, off: 0x%llx spt.off: 0x%x\n", gfn, lpn, i, off, info->spt_list[i].offset);
+-	return info->spt_list[i].spt + off;
+-}
+\ No newline at end of file
++	kref_get(&pool->refs);
++}
++
++static void dualslot_vma_close(struct vm_area_struct *vma)
++{
++	dualslot_put_pool(vma->vm_private_data);
++}
++
++static vm_fault_t dualslot_vma_fault(struct vm_fault *vmf)
++{
++	/* Never replace a missing table page with an unrelated shmem page. */
++	return VM_FAULT_SIGBUS;
++}
++
++static const struct vm_operations_struct dualslot_vm_ops = {
++	.open = dualslot_vma_open,
++	.close = dualslot_vma_close,
++	.fault = dualslot_vma_fault,
++};
++
++int dualslot_map_linear_spt(struct kvm *kvm, struct kvm_memslot_get_linear_spt *data)
++{
++	struct kvm_memory_slot *slot;
++	struct kvm_dual_spt *pool;
++	struct mm_struct *mm = current->mm;
++	int i, j, ret = -EINVAL;
++
++	/* This ABI exports writable hardware page tables to the VMM. */
++	if (!capable(CAP_SYS_RAWIO) || mm != kvm->mm)
++		return -EPERM;
++
++	mutex_lock(&kvm->slots_lock);
++	slot = gfn_to_memslot(kvm, data->gfn);
++	if (!slot || !(slot->flags & KVM_MEMSLOT_DUAL_MODE) ||
++	    data->gfn != slot->base_gfn || !slot->aux) {
++		mutex_unlock(&kvm->slots_lock);
++		return -EINVAL;
++	}
++	pool = slot->aux;
++	kref_get(&pool->refs);
++	mutex_unlock(&kvm->slots_lock);
++
++	ret = mmap_write_lock_killable(mm);
++	if (ret)
++		goto put;
++	data->n = 0;
++	/* Validate every requested VMA before modifying any of them. */
++	for (i = 0; i < pool->info.n; i++) {
++		unsigned long addr = (unsigned long)data->spt_list[i].spt;
++		unsigned long size = (unsigned long)pool->info.spt_list[i].npages * PAGE_SIZE;
++		struct vm_area_struct *vma = find_vma(mm, addr);
++
++		ret = -EINVAL;
++		if (!addr || !vma || vma->vm_start != addr ||
++		    vma->vm_end - addr != size || !(vma->vm_flags & VM_SHARED) ||
++		    !(vma->vm_flags & VM_WRITE) ||
++		    vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP | VM_IO) ||
++		    vma->vm_private_data || !vma->vm_file || !shmem_file(vma->vm_file) ||
++		    (vma->vm_ops && (vma->vm_ops->open || vma->vm_ops->close)))
++			goto unlock;
++		for (j = 0; j < i; j++)
++			if (data->spt_list[j].spt == data->spt_list[i].spt)
++				goto unlock;
++	}
++
++	for (i = 0; i < pool->info.n; i++) {
++		struct kvm_memslot_linear_spt *chunk = &pool->info.spt_list[i];
++		unsigned long addr = (unsigned long)data->spt_list[i].spt;
++		struct vm_area_struct *vma = find_vma(mm, addr);
++
++		/*
++		 * Pin the pool even if insertion fails part-way.  VMA close (or
++		 * process exit) releases it.  vm_insert_page takes page refs too;
++		 * unlike remap_pfn_range it rejects populated PTEs without BUG.
++		 */
++		vma->vm_private_data = pool;
++		vma->vm_ops = &dualslot_vm_ops;
++		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_MIXEDMAP);
++		dualslot_vma_open(vma);
++		for (j = 0; j < chunk->npages; j++) {
++			ret = vm_insert_page(vma, addr + j * PAGE_SIZE,
++					    virt_to_page((char *)chunk->spt + j * PAGE_SIZE));
++			if (ret)
++				goto unlock;
++		}
++		data->spt_list[i].npages = chunk->npages;
++		data->spt_list[i].offset = chunk->offset;
++		data->n++;
++	}
++	ret = 0;
++unlock:
++	mmap_write_unlock(mm);
++put:
++	dualslot_put_pool(pool);
++	return ret;
++}
+diff --git a/CylonLinux/include/linux/kvm_ext.h b/CylonLinux/include/linux/kvm_ext.h
+index 947210376..21ffaa09e 100644
+--- a/CylonLinux/include/linux/kvm_ext.h
++++ b/CylonLinux/include/linux/kvm_ext.h
+@@ -37,7 +37,8 @@ int kvm_arch_vm_ioctl_get_linear_spt(struct kvm *kvm, struct kvm_memslot_get_lin
+ int dualslot_create_leaf_spt_cont(struct kvm_memory_slot *slot);
+ int dualslot_destroy_leaf_spt_cont(struct kvm_memory_slot *slot);
+ u64 *dualslot_get_leaf_spt(struct kvm_memory_slot *slot, gfn_t gfn);
++int dualslot_map_linear_spt(struct kvm *kvm, struct kvm_memslot_get_linear_spt *data);
+ // int kvm_arch_vcpu_ioctl_get_root_sptep(struct kvm_vcpu *vcpu, struct kvm_get_root_sptep *data)
+ 
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/CylonLinux/virt/kvm/kvm_main.c b/CylonLinux/virt/kvm/kvm_main.c
+index 3309ab141..6da44a97b 100644
+--- a/CylonLinux/virt/kvm/kvm_main.c
++++ b/CylonLinux/virt/kvm/kvm_main.c
+@@ -982,6 +982,8 @@ static void kvm_destroy_dirty_bitmap(struct kvm_memory_slot *memslot)
+ static void kvm_free_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
+ {
+ 	kvm_destroy_dirty_bitmap(slot);
++	if (slot->aux)
++		dualslot_destroy_leaf_spt_cont(slot);
+ 
+ 	kvm_arch_free_memslot(kvm, slot);
+ 
+@@ -1740,6 +1742,7 @@ static void kvm_copy_memslot(struct kvm_memory_slot *dest,
+ 	dest->flags = src->flags;
+ 	dest->id = src->id;
+ 	dest->as_id = src->as_id;
++	dest->aux = src->aux;
+ }
+ 
+ static void kvm_invalidate_memslot(struct kvm *kvm,
+@@ -1791,9 +1794,6 @@ static void kvm_create_memslot(struct kvm *kvm,
+ 	kvm_replace_memslot(kvm, NULL, new);
+ 	kvm_activate_memslot(kvm, NULL, new);
+ 
+-	if (new->flags & KVM_MEMSLOT_DUAL_MODE) {
+-		dualslot_create_leaf_spt_cont(new);
+-	}
+ }
+ 
+ static void kvm_delete_memslot(struct kvm *kvm,
+@@ -1807,9 +1807,6 @@ static void kvm_delete_memslot(struct kvm *kvm,
+ 	kvm_replace_memslot(kvm, old, NULL);
+ 	kvm_activate_memslot(kvm, invalid_slot, NULL);
+ 
+-	if (old->flags & KVM_MEMSLOT_DUAL_MODE) {
+-		dualslot_destroy_leaf_spt_cont(old);
+-	}
+ }
+ 
+ static void kvm_move_memslot(struct kvm *kvm,
+@@ -2030,6 +2027,18 @@ int __kvm_set_memory_region(struct kvm *kvm,
+ 	base_gfn = (mem->guest_phys_addr >> PAGE_SHIFT);
+ 	npages = (mem->memory_size >> PAGE_SHIFT);
+ 
++	/* Linear leaf pages must cover whole, aligned 2MiB GPA ranges. */
++	if (mem->flags & KVM_MEMSLOT_DUAL_MODE) {
++		if ((base_gfn | npages) & 511 ||
++		    mem->flags & (KVM_MEM_READONLY | KVM_MEM_LOG_DIRTY_PAGES))
++			return -EINVAL;
++	}
++	if (old && ((old->flags | mem->flags) & KVM_MEMSLOT_DUAL_MODE)) {
++		/* No moving/reinterpreting a userspace-exported table in place. */
++		if (base_gfn != old->base_gfn || mem->flags != old->flags)
++			return -EOPNOTSUPP;
++	}
++
+ 	if (!old || !old->npages) {
+ 		change = KVM_MR_CREATE;
+ 
+@@ -2074,9 +2083,23 @@ int __kvm_set_memory_region(struct kvm *kvm,
+ 	new->flags = mem->flags;
+ 	new->userspace_addr = mem->userspace_addr;
+ 
++	/* Initialize before publishing the memslot; propagate allocation errors. */
++	if (change == KVM_MR_CREATE && (new->flags & KVM_MEMSLOT_DUAL_MODE)) {
++		r = dualslot_create_leaf_spt_cont(new);
++		if (r) {
++			kfree(new);
++			return r;
++		}
++	} else if (old) {
++		new->aux = old->aux;
++	}
++
+ 	r = kvm_set_memslot(kvm, old, new, change);
+-	if (r)
++	if (r) {
++		if (change == KVM_MR_CREATE && new->aux)
++			dualslot_destroy_leaf_spt_cont(new);
+ 		kfree(new);
++	}
+ 	return r;
+ }
+ EXPORT_SYMBOL_GPL(__kvm_set_memory_region);
