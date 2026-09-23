@@ -1,0 +1,10 @@
+[options]
+kvm = enabled
+slirp = enabled
+docs = disabled
+prefix = /usr/local
+wrap_mode = nodownload
+
+[properties]
+native_file = ['/home/ohdh95/graduate_work/Cylon/worktrees/paper06-v2/CylonFEMU/build-paper06-a2/config-meson.cross']
+

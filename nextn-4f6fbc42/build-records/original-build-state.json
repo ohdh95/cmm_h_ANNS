@@ -1,0 +1,52 @@
+{
+  "status": "built-unit-tested",
+  "started_utc": "2026-09-13T07:26:41.442530+00:00",
+  "source": "/home/ohdh95/graduate_work/Cylon/worktrees/paper06-v2",
+  "build": "/home/ohdh95/graduate_work/Cylon/worktrees/paper06-v2/CylonFEMU/build-paper06-a2",
+  "commands": [
+    [
+      "../configure",
+      "--target-list=x86_64-softmmu",
+      "--enable-kvm",
+      "--enable-slirp",
+      "--disable-download"
+    ],
+    [
+      "ninja",
+      "-j16",
+      "qemu-system-x86_64",
+      "tests/unit/test-femu-cxl-pending-fill",
+      "tests/unit/test-femu-cxl-request-lifetime"
+    ],
+    [
+      "./tests/unit/test-femu-cxl-pending-fill"
+    ],
+    [
+      "./tests/unit/test-femu-cxl-request-lifetime"
+    ],
+    [
+      "/usr/bin/python3",
+      "-B",
+      "../tests/unit/test-femu-spte-coherence.py"
+    ],
+    [
+      "./qemu-system-x86_64",
+      "--version"
+    ]
+  ],
+  "base": "42c976883d407c11bc2c7aef881d9739d1e1c85c",
+  "nextn_import": "718289533d63c2a2d2ecf3f3525c1eba31efc5f1",
+  "kernel_modified": false,
+  "tlb_mode": "synchronous-single-gfn",
+  "digest_enabled_for_measurement": false,
+  "hashes_computed": false,
+  "active_command": 5,
+  "command": [
+    "./qemu-system-x86_64",
+    "--version"
+  ],
+  "finished_utc": "2026-09-13T07:27:50.617724+00:00",
+  "binary": "/home/ohdh95/graduate_work/Cylon/worktrees/paper06-v2/CylonFEMU/build-paper06-a2/qemu-system-x86_64",
+  "binary_bytes": 69147048,
+  "binary_mtime_ns": 1789284450111691689
+}

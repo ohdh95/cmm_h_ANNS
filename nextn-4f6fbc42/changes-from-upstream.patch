@@ -1,0 +1,4333 @@
+diff --git a/CylonFEMU/.gitignore b/CylonFEMU/.gitignore
+index 54f24985d..d1efb2753 100644
+--- a/CylonFEMU/.gitignore
++++ b/CylonFEMU/.gitignore
+@@ -2,6 +2,9 @@
+ /build/
+ /build-femu/
+ build-femu/
++/build-nextn-async/
++/build-paper06/
++/build-paper06-a*/
+ /.cache/
+ /.vscode/
+ *.pyc
+diff --git a/CylonFEMU/femu-scripts/pin.sh b/CylonFEMU/femu-scripts/pin.sh
+index 821c106e4..c564497e9 100755
+--- a/CylonFEMU/femu-scripts/pin.sh
++++ b/CylonFEMU/femu-scripts/pin.sh
+@@ -1,25 +1,65 @@
+ #!/bin/bash
+ # Huaicheng Li <huaicheng@cs.uchicago.edu>
+-# pin vcpu and qemu main thread to certain set of physical CPUs
++# Pin QEMU control, vCPU, FTL, and poller threads to disjoint host CPUs.
+ #
++set -euo pipefail
+ 
+-NRCPUS="$(cat /proc/cpuinfo | grep "vendor_id" | wc -l)"
++mapfile -t qemu_pids < <(
++    pgrep -f '^build-femu/qemu-system-x86_64 -name FEMU-CXLSSD-VM( |$)'
++)
++if [[ ${#qemu_pids[@]} -ne 1 ]]; then
++    echo "Expected exactly one FEMU-CXLSSD-VM process, found ${#qemu_pids[@]}" >&2
++    exit 1
++fi
++qemu_pid=${qemu_pids[0]}
+ 
+-# pin vcpus (use at most 36 pCPUs)
+-sudo ./ftk/qmp-vcpu-pin -s ./qmp-sock 2 3 4 5 6 7 8 9 #$(seq 30 47) $(seq 24 29)
++mapfile -t ftl_tids < <(
++    awk -F': ' '/FEMU-FTL-Thread-TID:/ {print $NF}' log | sort -u
++)
++if [[ ${#ftl_tids[@]} -ne 1 ||
++      ! -d "/proc/$qemu_pid/task/${ftl_tids[0]}" ]]; then
++    echo "Expected exactly one live FEMU FTL thread in log" >&2
++    exit 1
++fi
++ftl_tid=${ftl_tids[0]}
+ 
+-# pin FEMU poller thread
+-POLLCPU=29
+-for poller in $(grep FEMU-NVMe-Poller-TID log | awk -F:\  '{print $3}'); do
+-    FEMU_POLLER_TID=$poller
+-    [[ -z $FEMU_POLLER_TID ]] && echo -e "\t===> FEMU NVMe Poller thread ID not found from log file..." && exit
+-    echo -e "===> Pinning FEMU NVMe poller thread to pCPU: $POLLCPU"
+-    sudo taskset -cp ${POLLCPU} $FEMU_POLLER_TID
+-    ((POLLCPU-=1))
++mapfile -t poller_tids < <(
++    awk -F': ' '/FEMU-NVMe-Poller-TID:/ {print $NF}' log | sort -u
++)
++if [[ ${#poller_tids[@]} -ne 8 ]]; then
++    echo "Expected exactly eight FEMU poller threads, found ${#poller_tids[@]}" >&2
++    exit 1
++fi
++for poller_tid in "${poller_tids[@]}"; do
++    if [[ ! -d "/proc/$qemu_pid/task/$poller_tid" ]]; then
++        echo "Poller TID $poller_tid is not part of QEMU PID $qemu_pid" >&2
++        exit 1
++    fi
+ done
+ 
++# Start with every QEMU thread in the control pool.  The commands below then
++# move measured workers to dedicated, non-overlapping CPUs.
++sudo taskset -apc 0-1,11-15 "$qemu_pid"
++
++# Pin eight vCPUs to host node 0 physical cores.
++sudo ./femu-scripts/ftk/qmp-vcpu-pin -s ./qmp-sock 2 3 4 5 6 7 8 9
++
++# Pin the single CXL-SSD FTL thread away from vCPUs and pollers.
++echo "===> Pinning FEMU FTL thread $ftl_tid to pCPU: 10"
++sudo taskset -cp 10 "$ftl_tid"
+ 
+-# pin main thread to the rest of pCPUs
+-#qemu_pid=$(ps -ef | grep qemu | grep -v grep | tail -n 1 | awk '{print $2}')
++# Pin the eight FEMU pollers to host node 0 CPUs 23 down to 16.
++POLLCPU=23
++for poller_tid in "${poller_tids[@]}"; do
++    echo "===> Pinning FEMU NVMe poller thread $poller_tid to pCPU: $POLLCPU"
++    sudo taskset -cp "$POLLCPU" "$poller_tid"
++    ((POLLCPU-=1))
++done
+ 
+-#sudo taskset -cp 1-$NRCPUS ${qemu_pid}
++echo "===> Final QEMU thread affinities"
++for task_path in "/proc/$qemu_pid"/task/*; do
++    task_tid=${task_path##*/}
++    task_name=$(<"$task_path/comm")
++    task_cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' "$task_path/status")
++    printf '%s\t%s\t%s\n' "$task_tid" "$task_name" "$task_cpus"
++done | sort -n
+diff --git a/CylonFEMU/femu-scripts/run-cxlssd.sh b/CylonFEMU/femu-scripts/run-cxlssd.sh
+index ead762a3e..411260b2f 100755
+--- a/CylonFEMU/femu-scripts/run-cxlssd.sh
++++ b/CylonFEMU/femu-scripts/run-cxlssd.sh
+@@ -1,42 +1,186 @@
+ #!/bin/bash
+ # Huaicheng Li <huaicheng@cs.uchicago.edu>
+ # Run FEMU with no SSD emulation logic, (e.g., for SCM/Optane emulation)
+-if [[ ! -e "$1" ]]; then
+-    echo "usage: $0 [ssd_size (MB)]"
++set -euo pipefail
++
++if [[ $# -ne 1 || ! "$1" =~ ^(49152|98304)$ ]]; then
++    echo "usage: $0 <49152|98304>  # SSD size in MiB"
++    exit 1
+ fi
+ 
+-# Image directory
+-# IMGDIR=$HOME/images
+-IMGDIR=~/images
+-# Virtual machine disk image
+-OSIMGF=$IMGDIR/ubuntu22.qcow2
++# Virtual machine OS disk.  The default preserves the artifact baseline;
++# experiments may opt into a disposable overlay and a buffered I/O backend.
++default_os_image="$HOME/images/ubuntu22.qcow2"
++OSIMGF=${CYLON_OS_IMAGE:-$default_os_image}
++os_disk_aio=${CYLON_OS_DISK_AIO:-native}
++os_disk_cache=${CYLON_OS_DISK_CACHE:-none}
++
++if [[ "$OSIMGF" != /* ]]; then
++    echo "CYLON_OS_IMAGE must be an absolute path" >&2
++    exit 1
++fi
+ 
+-if [[ ! -e "$OSIMGF" ]]; then
++if [[ ! -f "$OSIMGF" ]]; then
+ 	echo ""
+-	echo "VM disk image couldn't be found ..."
++	echo "VM disk image must be a regular file ..."
+ 	echo "Please prepare a usable VM image and place it as $OSIMGF"
+ 	echo "Once VM disk image is ready, please rerun this script again"
+ 	echo ""
+ 	exit
+ fi
++if [[ ! -r "$OSIMGF" || ! -w "$OSIMGF" ]]; then
++    echo "CYLON_OS_IMAGE must be readable and writable" >&2
++    exit 1
++fi
+ 
++canonical_os_image=$(realpath -e -- "$OSIMGF")
++if [[ "$canonical_os_image" != "$OSIMGF" ]]; then
++    echo "CYLON_OS_IMAGE must be canonical and symlink-free" >&2
++    exit 1
++fi
++if [[ "$OSIMGF" == *","* || "$OSIMGF" == *$'\n'* || "$OSIMGF" == *$'\r'* ]]; then
++    echo "CYLON_OS_IMAGE cannot contain comma or newline characters" >&2
++    exit 1
++fi
++case "${os_disk_aio}:${os_disk_cache}" in
++    native:none|threads:writeback) ;;
++    *)
++        echo "QEMU OS disk must use native/none baseline or threads/writeback safe mode" >&2
++        exit 1
++        ;;
++esac
+ 
+-# CXL-SSD backend memory parameters
+-# backend_dev="/dev/mem"
+-# bdev_offset=0xae80000000
+ 
+-backend_dev="/dev/cmahog"
+-bdev_offset=0
+-hpa_base=0xae80000000
++# CXL-SSD backend memory parameters.  The defaults preserve the validated
++# node-0 baseline.  A paper-like remote-NUMA run overrides all three values
++# from configs/paper-remote-node1-96g.env without changing this launcher.
++backend_dev=${CYLON_BACKEND_DEV:-/dev/mem}
++bdev_offset=${CYLON_BDEV_OFFSET_HEX:-${CYLON_HPA_BASE_HEX:-0x6880000000}}
++hpa_base=${CYLON_HPA_BASE_HEX:-$bdev_offset}
+ 
+-# CXL-SSD DRAM buffer parameters
+-policy=2 # Replacement policy [1:LIFO 2:FIFO 3:S3FIFO 4:CLOCK]
+-prf_dg=0 # Next-n Prefetch degree
++if [[ "$backend_dev" != /* ]]; then
++    echo "CYLON_BACKEND_DEV must be an absolute device path" >&2
++    exit 1
++fi
++if [[ ! "$bdev_offset" =~ ^0x[0-9a-fA-F]+$ ]]; then
++    echo "CYLON_BDEV_OFFSET_HEX must be a hexadecimal address" >&2
++    exit 1
++fi
++if [[ ! "$hpa_base" =~ ^0x[0-9a-fA-F]+$ ]]; then
++    echo "CYLON_HPA_BASE_HEX must be a hexadecimal address" >&2
++    exit 1
++fi
++if (( bdev_offset % 4096 != 0 || hpa_base % 4096 != 0 )); then
++    echo "Cylon backend addresses must be 4 KiB aligned" >&2
++    exit 1
++fi
++if [[ "$backend_dev" == "/dev/mem" ]] && (( bdev_offset != hpa_base )); then
++    echo "For /dev/mem, CYLON_BDEV_OFFSET_HEX and CYLON_HPA_BASE_HEX must match" >&2
++    exit 1
++fi
++
++# CXL-SSD DRAM buffer parameters. Defaults preserve the public artifact.
++policy=${CYLON_REPLACEMENT_POLICY:-2} # [1:LIFO 2:FIFO 3:CLOCK 4:S3FIFO]
++prf_dg=${CYLON_PREFETCH_DEGREE:-0}   # Next-N prefetch degree
++buffer_way=${CYLON_BUFFER_WAY:-0}    # [0:1 1:2 2:4 3:8 4:16 5:full]
++nextn_max_inflight=${CYLON_NEXTN_MAX_INFLIGHT:-4096}
++
++if [[ ! "$policy" =~ ^[1-4]$ ]]; then
++    echo "CYLON_REPLACEMENT_POLICY must be in [1,4]" >&2
++    exit 1
++fi
++if [[ ! "$prf_dg" =~ ^[0-9]+$ ]] || (( prf_dg > 255 )); then
++    echo "CYLON_PREFETCH_DEGREE must be in [0,255]" >&2
++    exit 1
++fi
++if [[ ! "$buffer_way" =~ ^[0-5]$ ]]; then
++    echo "CYLON_BUFFER_WAY must be in [0,5]" >&2
++    exit 1
++fi
++if [[ ! "$nextn_max_inflight" =~ ^[0-9]+$ ]] ||
++   (( nextn_max_inflight == 0 || nextn_max_inflight > 4294967295 )); then
++    echo "CYLON_NEXTN_MAX_INFLIGHT must be in [1,4294967295]" >&2
++    exit 1
++fi
+ 
+ # Configurable SSD Controller layout parameters (must be power of 2)
+ ssd_size=$1		# in MegaBytes
+-bufsz=$((ssd_size/20))
+-skip_ftl=0
++bufsz=${CYLON_CACHE_SIZE_MIB:-$((ssd_size/20))}
++skip_ftl=${CYLON_CXL_SKIP_FTL:-0}
++
++if [[ ! "$bufsz" =~ ^[0-9]+$ ]] || (( bufsz <= 0 || bufsz > ssd_size )); then
++    echo "CYLON_CACHE_SIZE_MIB must be in [1, SSD size]" >&2
++    exit 1
++fi
++if [[ ! "$skip_ftl" =~ ^[01]$ ]]; then
++    echo "CYLON_CXL_SKIP_FTL must be 0 or 1" >&2
++    exit 1
++fi
++
++# Guest CPU/DRAM sizing. Eight vCPUs remain the reproducible default.  The
++# BigANN helper-load experiment uses sixteen so eight search workers and two
++# helper workers can be pinned to disjoint guest CPUs.
++n_threads=${CYLON_GUEST_VCPUS:-8}
++dram_size=${CYLON_GUEST_DRAM:-16G}
++
++case "$n_threads" in
++    8|16) ;;
++    *)
++        echo "CYLON_GUEST_VCPUS must be one of: 8, 16" >&2
++        exit 1
++        ;;
++esac
++
++case "$dram_size" in
++    16G|96G|128G) ;;
++    *)
++        echo "CYLON_GUEST_DRAM must be one of: 16G, 96G, 128G" >&2
++        exit 1
++        ;;
++esac
++
++qemu_memory="${dram_size},maxmem=128G,slots=8"
++qemu_memory_backend="memory-backend-ram,size=${dram_size},policy=bind,host-nodes=0,id=ram-node0,prealloc=on,prealloc-threads=${n_threads}"
++
++# Optional read-only 9p directory used to stage the EXP-11 dataset in the guest.
++# Keep this as an argv array so paths containing spaces remain one QEMU option.
++stage_source_dir=${CYLON_STAGE_SOURCE_DIR:-}
++stage_args=()
++
++if [[ -n "$stage_source_dir" ]]; then
++    if [[ "$stage_source_dir" != /* ]]; then
++        echo "CYLON_STAGE_SOURCE_DIR must be an absolute path" >&2
++        exit 1
++    fi
++    if [[ ! -e "$stage_source_dir" ]]; then
++        echo "CYLON_STAGE_SOURCE_DIR must name an existing directory" >&2
++        exit 1
++    fi
++    if [[ ! -d "$stage_source_dir" ]]; then
++        echo "CYLON_STAGE_SOURCE_DIR must name a directory" >&2
++        exit 1
++    fi
++
++    # QEMU parses -fsdev as a comma-separated key/value string.  Require the
++    # caller to provide the one canonical, symlink-free spelling so the path
++    # recorded in provenance is exactly the path QEMU exports.
++    canonical_stage_source_dir=$(realpath -e -- "$stage_source_dir")
++    if [[ "$canonical_stage_source_dir" != "$stage_source_dir" ]]; then
++        echo "CYLON_STAGE_SOURCE_DIR must be canonical and symlink-free" >&2
++        exit 1
++    fi
++    if [[ "$stage_source_dir" == *","* ||
++          "$stage_source_dir" == *$'\n'* ||
++          "$stage_source_dir" == *$'\r'* ]]; then
++        echo "CYLON_STAGE_SOURCE_DIR cannot contain comma or newline characters" >&2
++        exit 1
++    fi
++
++    stage_args=(
++        -fsdev "local,id=exp11stage,path=${stage_source_dir},security_model=none,readonly=on"
++        -device "virtio-9p-pci,fsdev=exp11stage,mount_tag=exp11stage"
++    )
++fi
+ 
+ # 96GB
+ if [ $ssd_size -eq 98304 ]
+@@ -64,11 +208,17 @@ fi
+ 
+ 
+ # Latency in nanoseconds
+-pg_rd_lat=40000
++pg_rd_lat=${CYLON_NAND_READ_LAT_NS:-40000}
+ pg_wr_lat=200000
+ blk_er_lat=2000000
+ ch_xfer_lat=0
+ 
++if [[ ! "$pg_rd_lat" =~ ^[0-9]+$ ]] ||
++   (( pg_rd_lat <= 0 || pg_rd_lat > 2147483647 )); then
++    echo "CYLON_NAND_READ_LAT_NS must be in [1,2147483647]" >&2
++    exit 1
++fi
++
+ # GC Threshold (1-100)
+ gc_thres_pcent=75
+ gc_thres_pcent_high=95
+@@ -99,10 +249,27 @@ FEMU_OPTIONS=${FEMU_OPTIONS}",gc_thres_pcent_high=${gc_thres_pcent_high}"
+ FEMU_OPTIONS=${FEMU_OPTIONS}",bufsz_mb=${bufsz}"
+ FEMU_OPTIONS=${FEMU_OPTIONS}",replacement=${policy}"
+ FEMU_OPTIONS=${FEMU_OPTIONS}",prefetch_degree=${prf_dg}"
++FEMU_OPTIONS=${FEMU_OPTIONS}",buffer_way=${buffer_way}"
+ FEMU_OPTIONS=${FEMU_OPTIONS}",cxl_skip_ftl=${skip_ftl}"
++FEMU_OPTIONS=${FEMU_OPTIONS}",cxl_nextn_max_inflight=${nextn_max_inflight}"
+ FEMU_OPTIONS=${FEMU_OPTIONS}",multipoller_enabled=1"
+ 
+-echo ${FEMU_OPTIONS}
++printf 'FEMU_OPTIONS=%s\n' "$FEMU_OPTIONS"
++printf 'CYLON_BACKEND=%s,offset=%s,hpa_base=%s\n' \
++    "$backend_dev" "$bdev_offset" "$hpa_base"
++printf 'QEMU_MEMORY=-m %s\n' "$qemu_memory"
++printf 'QEMU_MEMORY_BACKEND=-object %s\n' "$qemu_memory_backend"
++printf 'QEMU_VCPUS=-smp %s numa_cpus=0-%s\n' "$n_threads" "$((n_threads-1))"
++printf 'QEMU_OS_IMAGE=%s\n' "$OSIMGF"
++printf 'QEMU_OS_DISK=aio=%s,cache=%s\n' "$os_disk_aio" "$os_disk_cache"
++
++if [[ "${CYLON_DRY_RUN:-0}" == "1" ]]; then
++    printf 'QEMU_STAGE_ARGC=%d\n' "${#stage_args[@]}"
++    for ((i = 0; i < ${#stage_args[@]}; i++)); do
++        printf 'QEMU_STAGE_ARGV[%d]=%q\n' "$i" "${stage_args[$i]}"
++    done
++    exit 0
++fi
+ 
+ nr_hugepages=$((ssd_size/2))
+ 
+@@ -110,27 +277,28 @@ echo 0 | sudo tee /proc/sys/kernel/numa_balancing
+ # echo $nr_hugepages | sudo tee /sys/devices/system/node/node1/hugepages/hugepages-2048kB/nr_hugepages
+ echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+ 
+-n_threads=8
+-dram_size=16G
+-
+-sudo x86_64-softmmu/qemu-system-x86_64 \
++sudo numactl \
++    --physcpubind=0-23 \
++    --membind=0 \
++    build-femu/qemu-system-x86_64 \
+     -name "FEMU-CXLSSD-VM" \
+     -machine type=q35,accel=kvm,nvdimm=on,cxl=on -enable-kvm \
+     -cpu host \
+     -smp $n_threads \
+-    -m $dram_size,maxmem=128G,slots=8 \
+-    -object memory-backend-ram,size=$dram_size,policy=bind,host-nodes=0,id=ram-node0,prealloc=on,prealloc-threads=$n_threads \
++    -m "$qemu_memory" \
++    -object "$qemu_memory_backend" \
+     -numa node,nodeid=0,cpus=0-$((n_threads-1)),memdev=ram-node0 \
+     --overcommit cpu-pm=on \
+     -device virtio-scsi-pci,id=scsi0 \
+     -device scsi-hd,drive=hd0 \
+-    -drive file=$OSIMGF,if=none,aio=native,cache=none,format=qcow2,id=hd0\
++    -drive "file=${OSIMGF},if=none,aio=${os_disk_aio},cache=${os_disk_cache},format=qcow2,id=hd0" \
++    "${stage_args[@]}" \
+     ${FEMU_OPTIONS} \
+     -device pxb-cxl,bus_nr=12,bus=pcie.0,id=cxl.1 \
+     -device cxl-rp,port=0,bus=cxl.1,id=root_port13,chassis=0,slot=2 \
+     -device cxl-type3,bus=root_port13,femu=femu-cxlssd,id=cxl-ssd0 \
+     -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=${ssd_size}M \
+-    -net user,hostfwd=tcp::8080-:22 \
++    -net user,hostfwd=tcp:127.0.0.1:8080-:22 \
+     -net nic,model=e1000 \
+     -nographic \
+-    -qmp unix:./qmp-sock,server,nowait 2>&1 | tee log
+\ No newline at end of file
++    -qmp unix:./qmp-sock,server,nowait 2>&1 | tee log
+diff --git a/CylonFEMU/hw/femu/bbssd/buffer.c b/CylonFEMU/hw/femu/bbssd/buffer.c
+index e6e6d9b76..9281c44bb 100644
+--- a/CylonFEMU/hw/femu/bbssd/buffer.c
++++ b/CylonFEMU/hw/femu/bbssd/buffer.c
+@@ -99,6 +99,46 @@ struct set* buffer_get_set(struct buffer *b, lpn_t lpn)
+ 	return &b->sets[get_set_idx(b,lpn)];
+ }
+ 
++static uint64_t buffer_set_capacity(const struct buffer *b)
++{
++	return b->way == WAY_FULL ? b->size : 1ULL << b->way;
++}
++
++bool buffer_reserve_fill_slot(struct buffer *b, lpn_t lpn)
++{
++	struct set *set;
++	uint64_t capacity;
++
++	if (b->size == 0) {
++		return false;
++	}
++
++	set = buffer_get_set(b, lpn);
++	capacity = buffer_set_capacity(b);
++	while ((uint64_t)set->cnt + set->reserved >= capacity && set->cnt > 0) {
++		if (b->ops.evict_victim(b, set) < 0) {
++			break;
++		}
++	}
++	if ((uint64_t)set->cnt + set->reserved >= capacity) {
++		return false;
++	}
++	set->reserved++;
++	return true;
++}
++
++void buffer_release_fill_slot(struct buffer *b, lpn_t lpn)
++{
++	struct set *set;
++
++	if (b->size == 0) {
++		return;
++	}
++	set = buffer_get_set(b, lpn);
++	g_assert(set->reserved > 0);
++	set->reserved--;
++}
++
+ // bool buffer_hit(struct buffer *b, lpn_t lpn)
+ //  {
+ // 	//Buffer lookup for 'read'
+@@ -151,41 +191,24 @@ struct set* buffer_get_set(struct buffer *b, lpn_t lpn)
+ // 	return (b->size !=0) && (b->entry_cnt > (b->size * b->force_pcent));
+ // }
+ 
+-bool buffer_insert_entry(struct buffer *b, struct buffer_entry *bentry, int prefetch)
++bool buffer_insert_entry(struct buffer *b, struct buffer_entry *bentry)
+ {
+ 	assert(bentry != NULL);
+-	bool res;
+-	lpn_t lpn;
+-	uint64_t start_lpn = bentry->lpn + b->stride;
+-	uint64_t end_lpn = start_lpn + b->degree;
+-	struct buffer_entry *pbentry = NULL;
+ 
+ 	if (b->size == 0) {
+-		// free(b);
+ 		return false;
+ 	}
+ 
+-	// return false;
+-	// printf("[FEMU CXL] Insert entry: lpn: %lx\n", bentry->lpn);
+-	res = b->ops.insert_entry(b, bentry);
+-	
+-	/* prefetch */
+-	if (prefetch == INSERT_PREFETCH) {
+-		// printf("[FEMU CXL] Prefetch start: lpn: %lx, prefetch: %lx - %lx\n",(*bentry)->lpn, start_lpn, end_lpn-1);
+-		for(lpn = start_lpn; lpn < end_lpn; lpn++){
+-			if (!valid_lpn(b->ssd, lpn))
+-				continue;
+-
+-			pbentry = buffer_lookup_entry(b, lpn);
+-			if (!pbentry) {
+-				pbentry = buffer_entry_init(b, lpn);
+-			}
+-			b->ops.insert_entry(b, pbentry);
+-		}
+-		// printf(">>> Done\n");
++	return b->ops.insert_entry(b, bentry);
++}
++
++bool buffer_insert_fill_entry(struct buffer *b, struct buffer_entry *bentry,
++			      bool slot_reserved)
++{
++	if (slot_reserved) {
++		buffer_release_fill_slot(b, bentry->lpn);
+ 	}
+-	
+-	return res;
++	return buffer_insert_entry(b, bentry);
+ }
+ 
+ 
+@@ -193,6 +216,21 @@ static int comp_buffer(const void *a, const void *b){
+ 	return ((struct buffer_entry*)a)->lpn - ((struct buffer_entry*)b)->lpn;
+ }
+ 
++static void buffer_clear_active_entry(struct buffer *buffer,
++				      struct buffer_entry *entry)
++{
++	/*
++	 * direct_mr_del() does not return until KVM has synchronously
++	 * invalidated this direct translation.  Thus an entry is never freed,
++	 * and buffer_clear() never returns to its control request, while a
++	 * stale direct-EPT translation can still bypass the CXL trap path.
++	 */
++	flush_pg(buffer->ssd, entry->lpn);
++	g_tree_remove(buffer->tree, entry);
++	direct_mr_del(buffer, entry->lpn);
++	free(entry);
++}
++
+ void buffer_clear(struct buffer *buffer)
+ {
+ 	int n_way = 1 << buffer->way;
+@@ -208,39 +246,63 @@ void buffer_clear(struct buffer *buffer)
+     
+     if (buffer->way == WAY_1) {
+         for (int i = 0; i < n_set; i++) {
++			g_assert(buffer->sets[i].reserved == 0);
+ 			if (buffer->sets[i].entry) {
+-				g_tree_remove(buffer->tree, buffer->sets[i].entry);
+-				flush_pg(buffer->ssd, buffer->sets[i].entry->lpn);
+-				direct_mr_del(buffer, buffer->sets[i].entry->lpn);
+-				free(buffer->sets[i].entry);
++				buffer_clear_active_entry(buffer, buffer->sets[i].entry);
++				buffer->sets[i].entry = NULL;
+ 			}
+ 				
+ 			buffer->sets[i].cnt = 0;
++			buffer->sets[i].reserved = 0;
+ 			buffer->sets[i].hand = NULL;
+ 		}
+     }
+ 	else {
+ 		for (int i = 0; i < n_set; i++) {
+ 			struct set *set = &buffer->sets[i];
++			g_assert(set->reserved == 0);
+ 			while(!QTAILQ_EMPTY(&set->queue)) {
+ 				struct buffer_entry *ent = QTAILQ_FIRST(&set->queue);
+ 				QTAILQ_REMOVE(&set->queue, ent, b_entry);
+-				
+-				flush_pg(buffer->ssd, ent->lpn);
+-				g_tree_remove(buffer->tree, ent);	//remove from avl tree
+-				direct_mr_del(buffer, ent->lpn);
++				buffer_clear_active_entry(buffer, ent);
++			}
+ 
+-				free(ent);
++			if (buffer->policy == S3FIFO) {
++				while (!QTAILQ_EMPTY(&set->small)) {
++					struct buffer_entry *ent = QTAILQ_FIRST(&set->small);
++					QTAILQ_REMOVE(&set->small, ent, b_entry);
++					buffer_clear_active_entry(buffer, ent);
++				}
++				while (!QTAILQ_EMPTY(&set->ghost)) {
++					struct buffer_entry *ent = QTAILQ_FIRST(&set->ghost);
++					QTAILQ_REMOVE(&set->ghost, ent, b_entry);
++					g_tree_remove(buffer->ghost_tree, ent);
++					free(ent);
++				}
++				QTAILQ_INIT(&set->small);
++				QTAILQ_INIT(&set->ghost);
++				set->cnt_small = 0;
++				set->cnt_main = 0;
++				set->cnt_ghost = 0;
+ 			}
+ 			buffer->sets[i].cnt = 0;
++			buffer->sets[i].reserved = 0;
+ 			buffer->sets[i].hand = NULL;
+ 			QTAILQ_INIT(&set->queue);
+-			QTAILQ_INIT(&set->tmp);
++			if (buffer->policy != S3FIFO) {
++				QTAILQ_INIT(&set->tmp);
++			}
+ 		}
+ 	}
+ 
+-	
++	if (buffer->tree) {
++		g_tree_destroy(buffer->tree);
++	}
+ 	buffer->tree = g_tree_new(comp_buffer);
++	if (buffer->ghost_tree) {
++		g_tree_destroy(buffer->ghost_tree);
++	}
++	buffer->ghost_tree = g_tree_new(comp_buffer);
+ 	// b->bitmap = bitmap_new(b->size);
+ 
+     buffer->read_hit = buffer->read_miss = 0; 
+@@ -249,6 +311,31 @@ void buffer_clear(struct buffer *buffer)
+ 
+ 	buffer->ins_cnt = 0;
+ 	buffer->evict_cnt = 0;
++	buffer->victim_trace_count = 0;
++	buffer->victim_trace_dropped = 0;
++	qatomic_set(&buffer->cxl_mmio_read_callbacks, 0);
++	qatomic_set(&buffer->cxl_skip_ftl_bypasses, 0);
++	qatomic_set(&buffer->cxl_mapped_nand_reads, 0);
++	qatomic_set(&buffer->cxl_unmapped_read_alloc_writes, 0);
++	qatomic_set(&buffer->cxl_modeled_nand_wait_ns, 0);
++	qatomic_set(&buffer->cxl_pending_demand_joins, 0);
++	qatomic_set(&buffer->cxl_pending_fill_completions, 0);
++	qatomic_set(&buffer->cxl_pending_inflight_peak, 0);
++	qatomic_set(&buffer->cxl_pending_current, 0);
++	qatomic_set(&buffer->cxl_prefetch_scheduled, 0);
++	qatomic_set(&buffer->cxl_prefetch_completed, 0);
++	qatomic_set(&buffer->cxl_prefetch_nand_reads, 0);
++	qatomic_set(&buffer->cxl_prefetch_modeled_nand_wait_ns, 0);
++	qatomic_set(&buffer->cxl_prefetch_resident_skips, 0);
++	qatomic_set(&buffer->cxl_prefetch_inflight_deduplicated, 0);
++	qatomic_set(&buffer->cxl_prefetch_invalid_skips, 0);
++	qatomic_set(&buffer->cxl_prefetch_unmapped_skips, 0);
++	qatomic_set(&buffer->cxl_prefetch_inflight_cap_drops, 0);
++	qatomic_set(&buffer->cxl_prefetch_slot_reservation_misses, 0);
++	qatomic_set(&buffer->cxl_demand_joined_prefetch_fill, 0);
++	qatomic_set(&buffer->cxl_tlb_batch_pages, 0);
++	qatomic_set(&buffer->cxl_tlb_batch_flushes, 0);
++	qatomic_set(&buffer->cxl_tlb_batch_windows, 0);
+ }
+ 
+ void buffer_init_set(struct buffer* buffer)
+@@ -293,6 +380,7 @@ void buffer_init_set(struct buffer* buffer)
+ 		}
+ 
+ 		buffer->sets[i].cnt = 0;
++		buffer->sets[i].reserved = 0;
+ 		buffer->sets[i].hand = NULL;
+ 	}
+ 
+@@ -315,4 +403,4 @@ void buffer_destroy_set(struct buffer *buffer)
+ 
+     free(buffer->sets);
+     printf("Destroying buffer done. WAY: %d, n_set: %ld\n", n_way, n_set);
+-}
+\ No newline at end of file
++}
+diff --git a/CylonFEMU/hw/femu/bbssd/buffer.h b/CylonFEMU/hw/femu/bbssd/buffer.h
+index 800ff24e1..b810706ff 100644
+--- a/CylonFEMU/hw/femu/bbssd/buffer.h
++++ b/CylonFEMU/hw/femu/bbssd/buffer.h
+@@ -4,6 +4,7 @@
+ #include "../nvme.h"
+ // #include "ftl.h"
+ typedef uint64_t lpn_t;
++#define BUFFER_VICTIM_TRACE_CAPACITY 256
+ struct ssd;
+ 
+ int flush_pg(struct ssd* ssd, lpn_t lpn);
+@@ -64,6 +65,7 @@ struct set {
+     
+     struct buffer_entry *hand;   // clock hand; NULL if empty
+     int cnt;
++    int reserved;
+ };
+ 
+ enum {
+@@ -108,6 +110,34 @@ struct buffer {
+ 
+     uint64_t ins_cnt;
+     uint64_t evict_cnt;
++    lpn_t victim_trace[BUFFER_VICTIM_TRACE_CAPACITY];
++    uint64_t victim_trace_count;
++    uint64_t victim_trace_dropped;
++
++    /* CXL path-breakdown counters, reset with the existing stats window. */
++    uint64_t cxl_mmio_read_callbacks;
++    uint64_t cxl_skip_ftl_bypasses;
++    uint64_t cxl_mapped_nand_reads;
++    uint64_t cxl_unmapped_read_alloc_writes;
++    uint64_t cxl_modeled_nand_wait_ns;
++    uint64_t cxl_pending_demand_joins;
++    uint64_t cxl_pending_fill_completions;
++    uint64_t cxl_pending_inflight_peak;
++    uint64_t cxl_pending_current;
++    uint64_t cxl_prefetch_scheduled;
++    uint64_t cxl_prefetch_completed;
++    uint64_t cxl_prefetch_nand_reads;
++    uint64_t cxl_prefetch_modeled_nand_wait_ns;
++    uint64_t cxl_prefetch_resident_skips;
++    uint64_t cxl_prefetch_inflight_deduplicated;
++    uint64_t cxl_prefetch_invalid_skips;
++    uint64_t cxl_prefetch_unmapped_skips;
++    uint64_t cxl_prefetch_inflight_cap_drops;
++    uint64_t cxl_prefetch_slot_reservation_misses;
++    uint64_t cxl_demand_joined_prefetch_fill;
++    uint64_t cxl_tlb_batch_pages;
++    uint64_t cxl_tlb_batch_flushes;
++    uint64_t cxl_tlb_batch_windows;
+     
+     uint64_t gen;
+ 
+@@ -115,13 +145,6 @@ struct buffer {
+ };
+ 
+ 
+-enum {
+-    INSERT_NO_PREFETCH = 0,
+-    INSERT_PREFETCH = 1,
+-};
+-
+-
+-
+ void direct_mr_add(struct buffer *b, lpn_t lpn);
+ void direct_mr_del(struct buffer *b, lpn_t lpn);
+ 
+@@ -131,11 +154,14 @@ bool buffer_full(struct buffer *b);
+ bool buffer_force_eviction(struct buffer *b);
+ struct buffer_entry* buffer_lookup_entry(struct buffer *b, lpn_t lpn);
+ struct set* buffer_get_set(struct buffer *b, lpn_t lpn);
++bool buffer_reserve_fill_slot(struct buffer *b, lpn_t lpn);
++void buffer_release_fill_slot(struct buffer *b, lpn_t lpn);
+ // bool buffer_hit(struct buffer *b, lpn_t lpn);
+ 
+ // struct buffer_entry* buffer_select_victim(struct buffer *);
+ // bool buffer_evict_victim(struct buffer *, struct buffer_entry *);
+-bool buffer_insert_entry(struct buffer *, struct buffer_entry *, int);
++bool buffer_insert_entry(struct buffer *, struct buffer_entry *);
++bool buffer_insert_fill_entry(struct buffer *, struct buffer_entry *, bool);
+ void buffer_clear(struct buffer *);
+ void buffer_init_set(struct buffer *);
+ void buffer_destroy_set(struct buffer *);
+diff --git a/CylonFEMU/hw/femu/bbssd/fifo.c b/CylonFEMU/hw/femu/bbssd/fifo.c
+index 99adc5c2c..d00d5a63d 100644
+--- a/CylonFEMU/hw/femu/bbssd/fifo.c
++++ b/CylonFEMU/hw/femu/bbssd/fifo.c
+@@ -29,6 +29,14 @@ int fifo_evict_victim(struct buffer *b, struct set *set)
+ 	g_tree_remove(b->tree, victim);	//remove from avl tree
+ 	direct_mr_del(b, victim->lpn);
+ 
++	b->evict_cnt++;
++	if (b->victim_trace_count < BUFFER_VICTIM_TRACE_CAPACITY) {
++		b->victim_trace[b->victim_trace_count++] = victim->lpn;
++	}
++	else {
++		b->victim_trace_dropped++;
++	}
++
+ 	free(victim);
+ 	b->entry_cnt--;
+ 	set->cnt--;
+@@ -69,6 +77,7 @@ int fifo_insert_entry(struct buffer *b, struct buffer_entry *eptr)
+ 
+ 		b->entry_cnt++;
+ 		set->cnt++;
++		b->ins_cnt++;
+ 		
+ 		return 1;
+ 	}
+@@ -79,4 +88,3 @@ int fifo_insert_entry(struct buffer *b, struct buffer_entry *eptr)
+ 	/* If the entry is already in buffer, just return*/
+ 	return 0;
+ }
+-
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl-map-digest.c b/CylonFEMU/hw/femu/bbssd/ftl-map-digest.c
+new file mode 100644
+index 000000000..db42288c4
+--- /dev/null
++++ b/CylonFEMU/hw/femu/bbssd/ftl-map-digest.c
+@@ -0,0 +1,106 @@
++#include "qemu/osdep.h"
++
++#include "ftl-map-digest.h"
++
++#define RAW_PPA_BATCH_ENTRIES 4096U
++
++static void checksum_u32_le(GChecksum *checksum, uint32_t value)
++{
++    const uint32_t little_endian = GUINT32_TO_LE(value);
++
++    g_checksum_update(checksum, (const guchar *)&little_endian,
++                      sizeof(little_endian));
++}
++
++static void checksum_u64_le(GChecksum *checksum, uint64_t value)
++{
++    const uint64_t little_endian = GUINT64_TO_LE(value);
++
++    g_checksum_update(checksum, (const guchar *)&little_endian,
++                      sizeof(little_endian));
++}
++
++static void checksum_geometry(GChecksum *checksum,
++                              const CylonFtlMapGeometry *geometry)
++{
++    static const char schema[] = CYLON_FTL_MAP_DIGEST_SCHEMA;
++
++    g_checksum_update(checksum, (const guchar *)schema, sizeof(schema) - 1);
++    checksum_u32_le(checksum, CYLON_FTL_MAP_DIGEST_VERSION);
++    checksum_u32_le(checksum, CYLON_FTL_MAP_DIGEST_PPA_BYTES);
++
++    checksum_u32_le(checksum, geometry->blk_bits);
++    checksum_u32_le(checksum, geometry->pg_bits);
++    checksum_u32_le(checksum, geometry->sec_bits);
++    checksum_u32_le(checksum, geometry->pl_bits);
++    checksum_u32_le(checksum, geometry->lun_bits);
++    checksum_u32_le(checksum, geometry->ch_bits);
++    checksum_u32_le(checksum, geometry->rsv_bits);
++
++    checksum_u64_le(checksum, geometry->sector_bytes);
++    checksum_u64_le(checksum, geometry->sectors_per_page);
++    checksum_u64_le(checksum, geometry->pages_per_block);
++    checksum_u64_le(checksum, geometry->blocks_per_plane);
++    checksum_u64_le(checksum, geometry->planes_per_lun);
++    checksum_u64_le(checksum, geometry->luns_per_channel);
++    checksum_u64_le(checksum, geometry->channels);
++    checksum_u64_le(checksum, geometry->lpn_count);
++}
++
++bool cylon_ftl_map_digest_compute(const CylonFtlMapGeometry *geometry,
++                                  const void *entries, size_t entry_stride,
++                                  size_t raw_ppa_offset,
++                                  CylonFtlMapDigest *result)
++{
++    uint64_t little_endian_batch[RAW_PPA_BATCH_ENTRIES];
++    const uint8_t *entry_bytes = entries;
++    uint64_t mapped_count = 0;
++    uint64_t batch_count = 0;
++    GChecksum *checksum;
++
++    if (!geometry || !result ||
++        (geometry->lpn_count && !entries) ||
++        entry_stride < CYLON_FTL_MAP_DIGEST_PPA_BYTES ||
++        raw_ppa_offset >
++            entry_stride - CYLON_FTL_MAP_DIGEST_PPA_BYTES ||
++        (geometry->lpn_count &&
++         geometry->lpn_count >
++             (G_MAXSIZE - raw_ppa_offset) / entry_stride)) {
++        return false;
++    }
++
++    checksum = g_checksum_new(G_CHECKSUM_SHA256);
++    if (!checksum) {
++        return false;
++    }
++    checksum_geometry(checksum, geometry);
++
++    for (uint64_t lpn = 0; lpn < geometry->lpn_count; lpn++) {
++        uint64_t raw_ppa;
++
++        memcpy(&raw_ppa,
++               entry_bytes + (size_t)lpn * entry_stride + raw_ppa_offset,
++               sizeof(raw_ppa));
++        if (raw_ppa != UINT64_MAX) {
++            mapped_count++;
++        }
++        little_endian_batch[batch_count++] = GUINT64_TO_LE(raw_ppa);
++        if (batch_count == RAW_PPA_BATCH_ENTRIES) {
++            g_checksum_update(checksum, (const guchar *)little_endian_batch,
++                              sizeof(little_endian_batch));
++            batch_count = 0;
++        }
++    }
++    if (batch_count) {
++        g_checksum_update(checksum, (const guchar *)little_endian_batch,
++                          batch_count * sizeof(little_endian_batch[0]));
++    }
++
++    g_strlcpy(result->sha256, g_checksum_get_string(checksum),
++              sizeof(result->sha256));
++    result->lpn_count = geometry->lpn_count;
++    result->mapped_count = mapped_count;
++    result->unmapped_count = geometry->lpn_count - mapped_count;
++    g_checksum_free(checksum);
++    return true;
++}
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl-map-digest.h b/CylonFEMU/hw/femu/bbssd/ftl-map-digest.h
+new file mode 100644
+index 000000000..e769cbccf
+--- /dev/null
++++ b/CylonFEMU/hw/femu/bbssd/ftl-map-digest.h
+@@ -0,0 +1,70 @@
++#ifndef FEMU_FTL_MAP_DIGEST_H
++#define FEMU_FTL_MAP_DIGEST_H
++
++#include <glib.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define CYLON_FTL_MAP_DIGEST_SCHEMA "cylon-ftl-lpn-ppa-v1"
++#define CYLON_FTL_MAP_DIGEST_VERSION 1U
++#define CYLON_FTL_MAP_DIGEST_PPA_BYTES 8U
++#define CYLON_FTL_MAP_DIGEST_SHA256_HEX_BYTES 65U
++
++/*
++ * Canonical cylon-ftl-lpn-ppa-v1 SHA-256 byte stream
++ * --------------------------------------------------
++ *
++ * Multi-byte integers are unsigned and little endian.  There is no native
++ * structure padding in the stream.
++ *
++ *   ASCII "cylon-ftl-lpn-ppa-v1" (without a trailing NUL)
++ *   u32 schema version
++ *   u32 raw PPA bytes
++ *   u32 BLK_BITS, PG_BITS, SEC_BITS, PL_BITS, LUN_BITS, CH_BITS, RSV_BITS
++ *   u64 sector bytes, sectors/page, pages/block, blocks/plane,
++ *       planes/LUN, LUNs/channel, channels, LPN count
++ *   u64 raw PPA for LPN 0
++ *   ...
++ *   u64 raw PPA for LPN (LPN count - 1)
++ *
++ * The geometry makes the raw mapping-table representation unambiguous.  The
++ * schema version must be changed if this serialization changes.
++ */
++typedef struct CylonFtlMapGeometry {
++    uint32_t blk_bits;
++    uint32_t pg_bits;
++    uint32_t sec_bits;
++    uint32_t pl_bits;
++    uint32_t lun_bits;
++    uint32_t ch_bits;
++    uint32_t rsv_bits;
++
++    uint64_t sector_bytes;
++    uint64_t sectors_per_page;
++    uint64_t pages_per_block;
++    uint64_t blocks_per_plane;
++    uint64_t planes_per_lun;
++    uint64_t luns_per_channel;
++    uint64_t channels;
++    uint64_t lpn_count;
++} CylonFtlMapGeometry;
++
++typedef struct CylonFtlMapDigest {
++    char sha256[CYLON_FTL_MAP_DIGEST_SHA256_HEX_BYTES];
++    uint64_t lpn_count;
++    uint64_t mapped_count;
++    uint64_t unmapped_count;
++} CylonFtlMapDigest;
++
++/*
++ * Hash raw PPA fields embedded in an arbitrary fixed-stride entry array.
++ * raw_ppa_offset identifies the uint64_t raw PPA field within each entry.
++ * An entry is unmapped exactly when its raw PPA is UINT64_MAX.
++ */
++bool cylon_ftl_map_digest_compute(const CylonFtlMapGeometry *geometry,
++                                  const void *entries, size_t entry_stride,
++                                  size_t raw_ppa_offset,
++                                  CylonFtlMapDigest *result);
++
++#endif
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl.c b/CylonFEMU/hw/femu/bbssd/ftl.c
+index 4a0b87c93..465c36594 100644
+--- a/CylonFEMU/hw/femu/bbssd/ftl.c
++++ b/CylonFEMU/hw/femu/bbssd/ftl.c
+@@ -1,8 +1,32 @@
+ #include "ftl.h"
++#include "../cxlssd/cxl-pending-fill.h"
++#include "../kvm_ext.h"
++#include "qemu/processor.h"
++#include <sys/syscall.h>
+ 
+ //#define FEMU_DEBUG_FTL
+ 
+ static void *ftl_thread(void *arg);
++static void update_cxl_pending_peak(
++    struct buffer *buffer, const CylonCxlPendingTracker *tracker);
++
++void cylon_cxl_req_put(struct cxl_req *creq)
++{
++    if (cylon_cxl_request_put(&creq->lifetime)) {
++        g_free(creq);
++    }
++}
++
++static inline void complete_cxl_req(struct cxl_req *creq)
++{
++    if (!cylon_cxl_request_complete(&creq->lifetime, NULL, NULL)) {
++        ftl_err("CXL request completion state differs: seq=%" PRIu64
++                " state=%u\n", creq->lifetime.sequence,
++                cylon_cxl_request_state(&creq->lifetime));
++        abort();
++    }
++    cylon_cxl_req_put(creq);
++}
+ 
+ static inline bool should_gc(struct ssd *ssd)
+ {
+@@ -25,6 +49,41 @@ static inline void set_maptbl_ent(struct ssd *ssd, lpn_t lpn, struct ppa *ppa)
+     ssd->maptbl[lpn] = *ppa;
+ }
+ 
++static void compute_ftl_map_digest(struct ssd *ssd,
++                                   CylonFtlMapDigest *result)
++{
++    const struct ssdparams *spp = &ssd->sp;
++    const CylonFtlMapGeometry geometry = {
++        .blk_bits = BLK_BITS,
++        .pg_bits = PG_BITS,
++        .sec_bits = SEC_BITS,
++        .pl_bits = PL_BITS,
++        .lun_bits = LUN_BITS,
++        .ch_bits = CH_BITS,
++        .rsv_bits = 1,
++        .sector_bytes = spp->secsz,
++        .sectors_per_page = spp->secs_per_pg,
++        .pages_per_block = spp->pgs_per_blk,
++        .blocks_per_plane = spp->blks_per_pl,
++        .planes_per_lun = spp->pls_per_lun,
++        .luns_per_channel = spp->luns_per_ch,
++        .channels = spp->nchs,
++        .lpn_count = spp->tt_pgs,
++    };
++
++    /*
++     * This executes in the sole FTL consumer.  No mapping mutation can
++     * interleave with the snapshot, so completion is also a mapping barrier
++     * for every earlier CXL request on the queue.
++     */
++    if (!cylon_ftl_map_digest_compute(&geometry, ssd->maptbl,
++                                      sizeof(ssd->maptbl[0]),
++                                      offsetof(struct ppa, ppa), result)) {
++        ftl_err("failed to compute canonical FTL mapping digest\n");
++        abort();
++    }
++}
++
+ static uint64_t ppa2pgidx(struct ssd *ssd, struct ppa *ppa)
+ {
+     struct ssdparams *spp = &ssd->sp;
+@@ -398,6 +457,32 @@ static void buffer_init(struct ssd *ssd)
+ 
+     buffer->read_hit = buffer->read_miss = 0; 
+     buffer->write_hit = buffer->write_miss = 0;
++    buffer->ins_cnt = buffer->evict_cnt = 0;
++    buffer->victim_trace_count = 0;
++    buffer->victim_trace_dropped = 0;
++    buffer->cxl_mmio_read_callbacks = 0;
++    buffer->cxl_skip_ftl_bypasses = 0;
++    buffer->cxl_mapped_nand_reads = 0;
++    buffer->cxl_unmapped_read_alloc_writes = 0;
++    buffer->cxl_modeled_nand_wait_ns = 0;
++    buffer->cxl_pending_demand_joins = 0;
++    buffer->cxl_pending_fill_completions = 0;
++    buffer->cxl_pending_inflight_peak = 0;
++    buffer->cxl_pending_current = 0;
++    buffer->cxl_prefetch_scheduled = 0;
++    buffer->cxl_prefetch_completed = 0;
++    buffer->cxl_prefetch_nand_reads = 0;
++    buffer->cxl_prefetch_modeled_nand_wait_ns = 0;
++    buffer->cxl_prefetch_resident_skips = 0;
++    buffer->cxl_prefetch_inflight_deduplicated = 0;
++    buffer->cxl_prefetch_invalid_skips = 0;
++    buffer->cxl_prefetch_unmapped_skips = 0;
++    buffer->cxl_prefetch_inflight_cap_drops = 0;
++    buffer->cxl_prefetch_slot_reservation_misses = 0;
++    buffer->cxl_demand_joined_prefetch_fill = 0;
++    buffer->cxl_tlb_batch_pages = 0;
++    buffer->cxl_tlb_batch_flushes = 0;
++    buffer->cxl_tlb_batch_windows = 0;
+ 
+ 	switch (buffer->policy)
+ 	{
+@@ -474,6 +559,7 @@ void ssd_init(FemuCtrl *n)
+     if (n->bufsz)
+         ssd_init_buffer(n);
+     printf("\n###########\b, read_lat: %d\n", ssd->sp.pg_rd_lat);
++    qatomic_set(&ssd->ftl_should_stop, false);
+     qemu_thread_create(&ssd->ftl_thread, "FEMU-FTL-Thread", ftl_thread, n,
+                        QEMU_THREAD_JOINABLE);
+ }
+@@ -481,7 +567,12 @@ void ssd_init(FemuCtrl *n)
+ void ssd_reset(FemuCtrl *n)
+ {
+     struct ssd *ssd = n->ssd;
++
++    qatomic_set(&ssd->ftl_should_stop, true);
++    qemu_thread_join(&ssd->ftl_thread);
++    femu_kvm_spte_batch_begin();
+     buffer_clear(&ssd->dram_buffer);
++    femu_kvm_spte_batch_end(NULL, NULL);
+ 
+     /* Todo: Free malloced ssd internals*/
+ }
+@@ -930,7 +1021,7 @@ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+             // printf("[W_Buffer]: lpn(%" PRId64 ") cache hit!! %s. THIS MUST NOT BE HAPPENED!!\n", lpn, ssd->ssdname);
+             
+             bentry->dirty = true;
+-            buffer_insert_entry(buffer, bentry, INSERT_NO_PREFETCH);
++            buffer_insert_entry(buffer, bentry);
+         }
+         else {//buffer miss
+             hitcheck = false;
+@@ -994,7 +1085,7 @@ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+             maxlat = (sublat > maxlat) ? sublat : maxlat;
+ 
+             bentry = buffer_entry_init(buffer, lpn);
+-            buffer_insert_entry(buffer, bentry, INSERT_PREFETCH);
++            buffer_insert_entry(buffer, bentry);
+         }
+ 
+         /* Copy to BUFFER backend for consistency */
+@@ -1073,6 +1164,224 @@ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+ //     return maxlat;
+ // }
+ 
++static void record_cxl_tlb_batch(struct buffer *buffer, uint64_t pages,
++                                 uint64_t flushes)
++{
++    if (!pages) {
++        return;
++    }
++    qatomic_add(&buffer->cxl_tlb_batch_pages, pages);
++    qatomic_add(&buffer->cxl_tlb_batch_flushes, flushes);
++    qatomic_inc(&buffer->cxl_tlb_batch_windows);
++}
++
++static void publish_cxl_pending_fill(struct buffer *buffer,
++                                     CylonCxlPendingFill *fill)
++{
++    struct buffer_entry *bentry = buffer_lookup_entry(buffer, fill->lpn);
++
++    /*
++     * Pending pages stay outside the resident GTree and retain their MMIO
++     * SPTE.  Publishing the buffer entry here is the MMIO-to-Direct
++     * transition, and it must happen only after ready_time_ns.
++     */
++    if (buffer->size == 0) {
++        /* A zero-sized cache models every demand as a NAND-backed trap. */
++    } else if (!bentry) {
++        bentry = buffer_entry_init(buffer, fill->lpn);
++        if (!bentry) {
++            ftl_err("failed to allocate completed CXL fill for lpn=%" PRIu64
++                    "\n", fill->lpn);
++            abort();
++        }
++        bentry->dirty = fill->dirty;
++        buffer_insert_fill_entry(buffer, bentry, fill->slot_reserved);
++    } else {
++        /* Another FTL path may already have made this LPN resident. */
++        if (fill->slot_reserved) {
++            buffer_release_fill_slot(buffer, fill->lpn);
++        }
++        bentry->dirty = bentry->dirty || fill->dirty;
++        buffer_insert_entry(buffer, bentry);
++    }
++}
++
++static void retire_cxl_pending_fill(struct buffer *buffer,
++                                    CylonCxlPendingFill *fill)
++{
++    struct cxl_req *waiter;
++    uint64_t previous;
++
++    previous = qatomic_fetch_dec(&buffer->cxl_pending_current);
++    if (previous == 0) {
++        ftl_err("CXL pending-fill counter underflow\n");
++        abort();
++    }
++    qatomic_inc(&buffer->cxl_pending_fill_completions);
++    if (fill->prefetch_origin) {
++        qatomic_inc(&buffer->cxl_prefetch_completed);
++    }
++    while ((waiter = cylon_cxl_pending_pop_waiter(fill))) {
++        complete_cxl_req(waiter);
++    }
++    cylon_cxl_pending_fill_free(fill);
++}
++
++static void complete_ready_cxl_pending_fills(
++    struct buffer *buffer, CylonCxlPendingTracker *tracker)
++{
++    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    CylonCxlPendingFill *fill;
++    CylonCxlPendingFill *next = cylon_cxl_pending_peek(tracker);
++    GQueue completed = G_QUEUE_INIT;
++    uint64_t pages;
++    uint64_t flushes;
++
++    if (!next || next->ready_time_ns > now) {
++        return;
++    }
++
++    femu_kvm_spte_batch_begin();
++    while ((fill = cylon_cxl_pending_pop_ready(tracker, now))) {
++        publish_cxl_pending_fill(buffer, fill);
++        g_queue_push_tail(&completed, fill);
++        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    }
++    femu_kvm_spte_batch_end(&pages, &flushes);
++    record_cxl_tlb_batch(buffer, pages, flushes);
++
++    while ((fill = g_queue_pop_head(&completed))) {
++        retire_cxl_pending_fill(buffer, fill);
++    }
++}
++
++static void schedule_next_n_prefetches(FemuCtrl *n, struct ssd *ssd,
++                                       struct buffer *buffer,
++                                       CylonCxlPendingTracker *tracker,
++                                       lpn_t demand_lpn,
++                                       uint64_t trigger_time_ns)
++{
++    uint64_t index;
++
++    if (!buffer->degree || !buffer->size) {
++        return;
++    }
++
++    for (index = 0; index < (uint64_t)buffer->degree; index++) {
++        uint64_t delta = (uint64_t)buffer->stride + index;
++        lpn_t lpn;
++        struct ppa ppa;
++        struct nand_cmd command;
++        CylonCxlPendingFill *fill;
++        uint64_t latency;
++        bool created;
++
++        if (UINT64_MAX - demand_lpn < delta) {
++            qatomic_inc(&buffer->cxl_prefetch_invalid_skips);
++            continue;
++        }
++        lpn = demand_lpn + delta;
++        if (!valid_lpn(ssd, lpn)) {
++            qatomic_inc(&buffer->cxl_prefetch_invalid_skips);
++            continue;
++        }
++        if (buffer_lookup_entry(buffer, lpn)) {
++            qatomic_inc(&buffer->cxl_prefetch_resident_skips);
++            continue;
++        }
++        if (cylon_cxl_pending_lookup(tracker, lpn)) {
++            qatomic_inc(&buffer->cxl_prefetch_inflight_deduplicated);
++            continue;
++        }
++        if (tracker->prefetch_count >= n->cxl_nextn_max_inflight) {
++            qatomic_inc(&buffer->cxl_prefetch_inflight_cap_drops);
++            continue;
++        }
++
++        ppa = get_maptbl_ent(ssd, lpn);
++        if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
++            /* Prefetch never allocates or mutates an unmapped FTL entry. */
++            qatomic_inc(&buffer->cxl_prefetch_unmapped_skips);
++            continue;
++        }
++        if (!buffer_reserve_fill_slot(buffer, lpn)) {
++            qatomic_inc(&buffer->cxl_prefetch_slot_reservation_misses);
++            continue;
++        }
++
++        command.type = USER_IO;
++        command.cmd = NAND_READ;
++        command.stime = trigger_time_ns;
++        latency = ssd_advance_status(ssd, &ppa, &command);
++        fill = cylon_cxl_pending_get_or_create(
++            tracker, lpn, trigger_time_ns + latency, true, &created);
++        if (!created) {
++            ftl_err("duplicate Next-N fill creation for lpn=%" PRIu64 "\n",
++                    lpn);
++            abort();
++        }
++        fill->slot_reserved = true;
++        qatomic_inc(&buffer->cxl_prefetch_scheduled);
++        qatomic_inc(&buffer->cxl_prefetch_nand_reads);
++        qatomic_add(&buffer->cxl_prefetch_modeled_nand_wait_ns, latency);
++        qatomic_inc(&buffer->cxl_pending_current);
++        update_cxl_pending_peak(buffer, tracker);
++    }
++}
++
++static void drain_cxl_pending_fills(struct buffer *buffer,
++                                    CylonCxlPendingTracker *tracker)
++{
++    while (cylon_cxl_pending_peek(tracker)) {
++        CylonCxlPendingFill *next;
++        uint64_t now;
++
++        complete_ready_cxl_pending_fills(buffer, tracker);
++        next = cylon_cxl_pending_peek(tracker);
++        if (!next) {
++            break;
++        }
++        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        if (next->ready_time_ns > now + 1000) {
++            uint64_t delay_us = (next->ready_time_ns - now + 999) / 1000;
++
++            g_usleep(MIN(delay_us, 1000));
++        } else {
++            cpu_relax();
++        }
++    }
++}
++
++static void update_cxl_pending_peak(
++    struct buffer *buffer, const CylonCxlPendingTracker *tracker)
++{
++    uint64_t current = qatomic_read(&buffer->cxl_pending_inflight_peak);
++
++    while (current < tracker->peak) {
++        uint64_t observed = qatomic_cmpxchg(
++            &buffer->cxl_pending_inflight_peak, current, tracker->peak);
++
++        if (observed == current) {
++            break;
++        }
++        current = observed;
++    }
++}
++
++static bool nvme_to_ftl_rings_empty(const FemuCtrl *n)
++{
++    int i;
++
++    if (!n->to_ftl) {
++        return true;
++    }
++    for (i = 1; i <= n->nr_pollers; ++i) {
++        if (n->to_ftl[i] && femu_ring_count(n->to_ftl[i])) {
++            return false;
++        }
++    }
++    return true;
++}
+ 
+ static void *ftl_thread(void *arg)
+ {
+@@ -1082,129 +1391,208 @@ static void *ftl_thread(void *arg)
+     uint64_t lat = 0;
+     int rc;
+     int i;
++    CylonCxlPendingTracker pending;
+ 
+-    while (!*(ssd->dataplane_started_ptr)) {
++    femu_log("FEMU-FTL-Thread-TID: %ld\n", syscall(SYS_gettid));
++    fflush(stdout);
++
++    cylon_cxl_pending_tracker_init(&pending);
++    while (!*(ssd->dataplane_started_ptr) &&
++           !qatomic_read(&ssd->ftl_should_stop)) {
+         usleep(100000);
+     }
+ 
+-    /* FIXME: not safe, to handle ->to_ftl and ->to_poller gracefully */
+     ssd->to_ftl = n->to_ftl;
+     ssd->to_poller = n->to_poller;
+-
+     ssd->cxl_req = n->cxl_req;
+-    ssd->cxl_resp = n->cxl_resp;
+ 
+     struct buffer *buffer = &ssd->dram_buffer;
+-#ifdef LSA_TROLL    
++#ifdef LSA_TROLL
+     bool skip = false;
+ #endif
+-    bool read = false;
+-    // FILE *f = fopen("/home/necsst/cxlssd_io.log", "a");
+     while (1) {
+-        if (n->femu_mode == FEMU_CXLSSD_MODE) {
+-            // if (buffer_force_eviction(buffer))
+-            // {
+-            //     evict_victim(ssd);
+-            // }
++        complete_ready_cxl_pending_fills(buffer, &pending);
+ 
+-            if (ssd->cxl_req && femu_ring_count(ssd->cxl_req)) {
+-                struct cxl_req *creq = NULL;
+-                struct ppa ppa;
+-                struct buffer_entry *bentry;
+-                lpn_t lpn;
+-                
+-                rc = femu_ring_dequeue(ssd->cxl_req, (void *)&creq, 1);
+-                if (rc != 1) {
+-                    printf("FEMU: FTL cxl_req dequeue failed\n");
+-                }
+-                assert(creq != NULL);
++        if (qatomic_read(&ssd->ftl_should_stop) &&
++            (!ssd->cxl_req || !femu_ring_count(ssd->cxl_req)) &&
++            pending.count == 0 && nvme_to_ftl_rings_empty(n)) {
++            break;
++        }
++
++        if (n->femu_mode == FEMU_CXLSSD_MODE && ssd->cxl_req &&
++            femu_ring_count(ssd->cxl_req)) {
++            struct cxl_req *creq = NULL;
++            struct ppa ppa;
++            struct buffer_entry *bentry;
++            CylonCxlPendingFill *fill;
++            lpn_t lpn;
++            bool read;
++            bool created;
++
++            rc = femu_ring_dequeue(ssd->cxl_req, (void *)&creq, 1);
++            if (rc != 1) {
++                ftl_err("CXL request dequeue failed\n");
++                abort();
++            }
++            assert(creq != NULL);
++            if (!cylon_cxl_request_mark_dequeued(&creq->lifetime)) {
++                ftl_err("CXL request dequeue state differs: seq=%" PRIu64
++                        " state=%u\n", creq->lifetime.sequence,
++                        cylon_cxl_request_state(&creq->lifetime));
++                abort();
++            }
+ #ifdef LSA_TROLL
+-                switch (creq->ncmd->cmd) {
+-                case BUF_PRINT_STAT:
+-                    skip = true;
+-                    break;
+-                case BUF_CLEAR:
+-                    buffer_clear(buffer);
+-                    skip = true;
+-                    break;
+-                case SSD_INIT:
+-                    skip = true;
+-                    break;
+-                case INC_PREFETCH_DEGREE:
+-                    n->prefetch_degree = (n->prefetch_degree+1)%4;
+-                    buffer->degree = n->prefetch_degree;
+-                    // ssd_init_buffer(n);
+-                    skip = true;
+-                    break;
++            if (creq->ncmd.cmd >= BUF_PRINT_STAT) {
++                /* Control requests close the preceding measurement window. */
++                drain_cxl_pending_fills(buffer, &pending);
++            }
++            switch (creq->ncmd.cmd) {
++            case BUF_PRINT_STAT:
++                cylon_cxl_pending_reset_peak(&pending);
++                skip = true;
++                break;
++            case BUF_CLEAR:
++                femu_kvm_spte_batch_begin();
++                buffer_clear(buffer);
++                /* The clear starts a new window, so exclude its shootdown. */
++                femu_kvm_spte_batch_end(NULL, NULL);
++                cylon_cxl_pending_reset_peak(&pending);
++                skip = true;
++                break;
++            case SSD_INIT:
++                skip = true;
++                break;
++            case INC_PREFETCH_DEGREE:
++                n->prefetch_degree = (n->prefetch_degree + 1) % 9;
++                buffer->degree = n->prefetch_degree;
++                skip = true;
++                break;
++            case FTL_MAP_DIGEST:
++                if (!creq->map_digest_requested) {
++                    ftl_err("FTL_MAP_DIGEST request has no result buffer\n");
++                    abort();
+                 }
++                compute_ftl_map_digest(ssd, &creq->map_digest);
++                skip = true;
++                break;
++            }
+ 
+-                if (skip) {
+-                    skip = false;
+-                    rc = femu_ring_enqueue(ssd->cxl_resp, (void *)&creq, 1);
+-                    continue;
+-                }
++            if (skip) {
++                skip = false;
++                complete_cxl_req(creq);
++                continue;
++            }
+ #endif
+-                lpn = creq->lpn;
+-                lat = 0;
+-                read = (creq->ncmd->cmd == CXL_READ);
+-                // printf("[CXL]: lpn(0x%lx) %s\n", lpn, read?"READ":"WRITE");
++            lpn = creq->lpn;
++            lat = 0;
++            read = (creq->ncmd.cmd == CXL_READ);
+ 
+-                bentry = buffer_lookup_entry(buffer, lpn);
+-                if (bentry) {//buffer hit
+-                    rc = femu_ring_enqueue(ssd->cxl_resp, (void *)&creq, 1);
+-                    bentry->dirty = (bentry->dirty==false && read)?false:true;
++            if (!valid_lpn(ssd, lpn)) {
++                ftl_err("invalid demand CXL LPN: %" PRIu64 "\n", lpn);
++                abort();
++            }
+ 
+-                    if (read)   buffer->read_hit++;
+-                    else        buffer->write_hit++;
+-                    buffer_insert_entry(buffer, bentry, INSERT_NO_PREFETCH);
++            bentry = buffer_lookup_entry(buffer, lpn);
++            if (bentry) {
++                bentry->dirty = bentry->dirty || !read;
++                if (read) {
++                    buffer->read_hit++;
++                } else {
++                    buffer->write_hit++;
+                 }
+-                else {//buffer miss: fetch from NAND
+-                    bentry = buffer_entry_init(buffer, lpn);
+-                    bentry->dirty = (read)?false:true;
+-
+-                    if (read)   buffer->read_miss++;
+-                    else        buffer->write_miss++;
+-                    
+-                    ppa = get_maptbl_ent(ssd, lpn);
+-                    if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
+-                        creq->ncmd->cmd = NAND_READ;
+-                        lat += ssd_advance_status(ssd, &ppa, creq->ncmd);
+-                        // backend_memcpy(ssd, ppa, bentry->idx, NAND_TO_BUF);
+-                    }
+-                    else {
+-                        struct ppa new_ppa;
+-                        // printf("%s,lpn(%" PRId64 ") not mapped to valid ppa\n", ssd->ssdname, lpn);
+-                        // printf("Invalid ppa,ch:%d,lun:%d,blk:%d,pl:%d,pg:%d,sec:%d\n",
+-                        // ppa.g.ch, ppa.g.lun, ppa.g.blk, ppa.g.pl, ppa.g.pg, ppa.g.sec);
+-                        ftl_assert(valid_lpn(ssd, lpn));
+-                        new_ppa = get_new_page(ssd);
+-                        /* update maptbl */
+-                        set_maptbl_ent(ssd, lpn, &new_ppa);
+-                        /* update rmap */
+-                        set_rmap_ent(ssd, lpn, &new_ppa);
+-
+-                        mark_page_valid(ssd, &new_ppa);
+-                        ssd_advance_write_pointer(ssd);
+-
+-                        creq->ncmd->cmd = NAND_WRITE;
+-                        lat += ssd_advance_status(ssd, &new_ppa, creq->ncmd);
+-                        
+-                    }
+-                    creq->expire_time += lat;
+-                    rc = femu_ring_enqueue(ssd->cxl_resp, (void *)&creq, 1);
+-
+-                    buffer_insert_entry(buffer, bentry, INSERT_PREFETCH);
++                buffer_insert_entry(buffer, bentry);
++                complete_cxl_req(creq);
++                continue;
++            }
++
++            fill = cylon_cxl_pending_lookup(&pending, lpn);
++            if (fill) {
++                if (read) {
++                    buffer->read_miss++;
++                } else {
++                    buffer->write_miss++;
++                    fill->dirty = true;
+                 }
+-                /* clean one line if needed (in the background) */
+-                if (should_gc(ssd)) {
+-                    do_gc(ssd, false);
++                qatomic_inc(&buffer->cxl_pending_demand_joins);
++                if (fill->prefetch_origin && !fill->demand_joined) {
++                    fill->demand_joined = true;
++                    qatomic_inc(&buffer->cxl_demand_joined_prefetch_fill);
+                 }
++                cylon_cxl_pending_add_waiter(fill, creq);
++                continue;
++            }
++
++            if (read) {
++                buffer->read_miss++;
++            } else {
++                buffer->write_miss++;
++            }
++
++            ppa = get_maptbl_ent(ssd, lpn);
++            if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa)) {
++                creq->ncmd.cmd = NAND_READ;
++                lat = ssd_advance_status(ssd, &ppa, &creq->ncmd);
++                qatomic_inc(&buffer->cxl_mapped_nand_reads);
++            } else {
++                struct ppa new_ppa = get_new_page(ssd);
++
++                set_maptbl_ent(ssd, lpn, &new_ppa);
++                set_rmap_ent(ssd, lpn, &new_ppa);
++                mark_page_valid(ssd, &new_ppa);
++                ssd_advance_write_pointer(ssd);
++
++                creq->ncmd.cmd = NAND_WRITE;
++                lat = ssd_advance_status(ssd, &new_ppa, &creq->ncmd);
++                if (read) {
++                    qatomic_inc(&buffer->cxl_unmapped_read_alloc_writes);
++                }
++            }
++
++            qatomic_add(&buffer->cxl_modeled_nand_wait_ns, lat);
++            creq->expire_time += lat;
++            fill = cylon_cxl_pending_get_or_create(
++                &pending, lpn, creq->expire_time, false, &created);
++            if (!created) {
++                ftl_err("duplicate pending fill creation for lpn=%" PRIu64
++                        "\n", lpn);
++                abort();
++            }
++            fill->dirty = !read;
++            qatomic_inc(&buffer->cxl_pending_current);
++            update_cxl_pending_peak(buffer, &pending);
++            cylon_cxl_pending_add_waiter(fill, creq);
++
++            /*
++             * NAND reservations above are non-blocking model updates.  Trap
++             * all victims needed by this demand and its successors, then
++             * commit one synchronous shootdown while those NAND deadlines
++             * are already advancing.  The demand waiter is not woken until
++             * both its NAND fill and this cache/SPTE transaction complete.
++             */
++            {
++                uint64_t pages;
++                uint64_t flushes;
++
++                femu_kvm_spte_batch_begin();
++                fill->slot_reserved = buffer_reserve_fill_slot(buffer, lpn);
++                if (read) {
++                    schedule_next_n_prefetches(
++                        n, ssd, buffer, &pending, lpn,
++                        creq->ncmd.stime);
++                }
++                femu_kvm_spte_batch_end(&pages, &flushes);
++                record_cxl_tlb_batch(buffer, pages, flushes);
++            }
++
++            if (should_gc(ssd)) {
++                do_gc(ssd, false);
+             }
+         }
+ 
+         for (i = 1; i <= n->nr_pollers; i++) {
+-            if (!ssd->to_ftl[i] || !femu_ring_count(ssd->to_ftl[i]))
++            if (!ssd->to_ftl[i] || !femu_ring_count(ssd->to_ftl[i])) {
+                 continue;
++            }
+ 
+             rc = femu_ring_dequeue(ssd->to_ftl[i], (void *)&req, 1);
+             if (rc != 1) {
+@@ -1212,9 +1600,6 @@ static void *ftl_thread(void *arg)
+             }
+ 
+             ftl_assert(req);
+-            // if (n->io_logfile)
+-            //     fprintf(n->io_logfile, "%ld, %s, %lu, %u\n", req->stime, req->is_write?"W":"R", req->slba, req->nlb);
+-
+             switch (req->cmd.opcode) {
+             case NVME_CMD_WRITE:
+                 lat = ssd_write(ssd, req);
+@@ -1226,7 +1611,6 @@ static void *ftl_thread(void *arg)
+                 lat = 0;
+                 break;
+             default:
+-                //ftl_err("FTL received unkown request type, ERROR\n");
+                 ;
+             }
+ 
+@@ -1238,13 +1622,13 @@ static void *ftl_thread(void *arg)
+                 ftl_err("FTL to_poller enqueue failed\n");
+             }
+ 
+-            /* clean one line if needed (in the background) */
+             if (should_gc(ssd)) {
+                 do_gc(ssd, false);
+             }
+         }
+     }
+ 
++    cylon_cxl_pending_tracker_destroy(&pending);
+     return NULL;
+ }
+ 
+@@ -1290,4 +1674,4 @@ int flush_pg(struct ssd* ssd, lpn_t lpn)
+     maxlat = (curlat > maxlat) ? curlat : maxlat;
+ // }
+     return 0;
+-}
+\ No newline at end of file
++}
+diff --git a/CylonFEMU/hw/femu/bbssd/ftl.h b/CylonFEMU/hw/femu/bbssd/ftl.h
+index be4612cad..81866e9d2 100644
+--- a/CylonFEMU/hw/femu/bbssd/ftl.h
++++ b/CylonFEMU/hw/femu/bbssd/ftl.h
+@@ -3,6 +3,8 @@
+ 
+ #include "../nvme.h"
+ #include "buffer.h"
++#include "ftl-map-digest.h"
++#include "../cxlssd/cxl-request-lifetime.h"
+ 
+ #define INVALID_PPA     (~(0ULL))
+ #define INVALID_LPN     (~(0ULL))
+@@ -217,17 +219,19 @@ enum {
+     BUF_CLEAR,
+     SSD_INIT,
+     INC_PREFETCH_DEGREE,
++    FTL_MAP_DIGEST,
+ };
+ 
+ struct cxl_req {
+     /* request */
+-    struct nand_cmd *ncmd;
++    struct nand_cmd ncmd;
+     lpn_t lpn;
++    bool map_digest_requested;
+ 
+     /* response */
+     uint64_t expire_time;
+-
+-    size_t pos;
++    CylonFtlMapDigest map_digest;
++    CylonCxlRequestLifetime lifetime;
+ };
+ 
+ struct ssd {
+@@ -247,14 +251,16 @@ struct ssd {
+     struct rte_ring **to_poller;
+ 
+     struct rte_ring *cxl_req;
+-    struct rte_ring *cxl_resp;
+ 
+     struct buffer dram_buffer;
+ 
+     bool *dataplane_started_ptr;
+     QemuThread ftl_thread;
++    bool ftl_should_stop;
+ };
+ 
++void cylon_cxl_req_put(struct cxl_req *creq);
++
+ void ssd_init(FemuCtrl *n);
+ void ssd_reset(FemuCtrl *n);
+ 
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.c b/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.c
+new file mode 100644
+index 000000000..e19c8752a
+--- /dev/null
++++ b/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.c
+@@ -0,0 +1,234 @@
++#include "qemu/osdep.h"
++
++#include "hw/femu/cxlssd/cxl-pending-fill.h"
++
++static gint fill_lpn_compare(gconstpointer left, gconstpointer right)
++{
++    const CylonCxlPendingFill *a = left;
++    const CylonCxlPendingFill *b = right;
++
++    return a->lpn < b->lpn ? -1 : a->lpn > b->lpn;
++}
++
++static gint fill_ready_compare(const CylonCxlPendingFill *a,
++                               const CylonCxlPendingFill *b)
++{
++    if (a->ready_time_ns != b->ready_time_ns) {
++        return a->ready_time_ns < b->ready_time_ns ? -1 : 1;
++    }
++    return fill_lpn_compare(a, b);
++}
++
++static void fill_heap_swap(CylonCxlPendingTracker *tracker, size_t left,
++                           size_t right)
++{
++    CylonCxlPendingFill *a = g_ptr_array_index(tracker->ready_heap, left);
++    CylonCxlPendingFill *b = g_ptr_array_index(tracker->ready_heap, right);
++
++    g_ptr_array_index(tracker->ready_heap, left) = b;
++    g_ptr_array_index(tracker->ready_heap, right) = a;
++    b->heap_index = left;
++    a->heap_index = right;
++}
++
++static void fill_heap_sift_up(CylonCxlPendingTracker *tracker, size_t index)
++{
++    while (index) {
++        size_t parent = (index - 1) / 2;
++        CylonCxlPendingFill *fill =
++            g_ptr_array_index(tracker->ready_heap, index);
++        CylonCxlPendingFill *parent_fill =
++            g_ptr_array_index(tracker->ready_heap, parent);
++
++        if (fill_ready_compare(parent_fill, fill) <= 0) {
++            break;
++        }
++        fill_heap_swap(tracker, parent, index);
++        index = parent;
++    }
++}
++
++static void fill_heap_sift_down(CylonCxlPendingTracker *tracker, size_t index)
++{
++    size_t length = tracker->ready_heap->len;
++
++    while (true) {
++        size_t left = index * 2 + 1;
++        size_t right = left + 1;
++        size_t smallest = index;
++
++        if (left < length &&
++            fill_ready_compare(g_ptr_array_index(tracker->ready_heap, left),
++                               g_ptr_array_index(tracker->ready_heap,
++                                                 smallest)) < 0) {
++            smallest = left;
++        }
++        if (right < length &&
++            fill_ready_compare(g_ptr_array_index(tracker->ready_heap, right),
++                               g_ptr_array_index(tracker->ready_heap,
++                                                 smallest)) < 0) {
++            smallest = right;
++        }
++        if (smallest == index) {
++            break;
++        }
++        fill_heap_swap(tracker, index, smallest);
++        index = smallest;
++    }
++}
++
++void cylon_cxl_pending_tracker_init(CylonCxlPendingTracker *tracker)
++{
++    g_assert(tracker != NULL);
++
++    tracker->by_lpn = g_tree_new(fill_lpn_compare);
++    tracker->ready_heap = g_ptr_array_new();
++    tracker->count = 0;
++    tracker->prefetch_count = 0;
++    tracker->peak = 0;
++}
++
++void cylon_cxl_pending_tracker_destroy(CylonCxlPendingTracker *tracker)
++{
++    g_assert(tracker != NULL);
++    g_assert(tracker->count == 0);
++    g_assert(tracker->prefetch_count == 0);
++    g_assert(tracker->ready_heap->len == 0);
++
++    g_tree_destroy(tracker->by_lpn);
++    g_ptr_array_unref(tracker->ready_heap);
++    tracker->by_lpn = NULL;
++    tracker->ready_heap = NULL;
++}
++
++CylonCxlPendingFill *cylon_cxl_pending_lookup(
++    CylonCxlPendingTracker *tracker, uint64_t lpn)
++{
++    CylonCxlPendingFill key = { .lpn = lpn };
++
++    return g_tree_lookup(tracker->by_lpn, &key);
++}
++
++CylonCxlPendingFill *cylon_cxl_pending_get_or_create(
++    CylonCxlPendingTracker *tracker, uint64_t lpn, uint64_t ready_time_ns,
++    bool prefetch_origin, bool *created)
++{
++    CylonCxlPendingFill *fill = cylon_cxl_pending_lookup(tracker, lpn);
++
++    if (fill) {
++        if (created) {
++            *created = false;
++        }
++        return fill;
++    }
++
++    fill = g_new0(CylonCxlPendingFill, 1);
++    fill->lpn = lpn;
++    fill->ready_time_ns = ready_time_ns;
++    fill->prefetch_origin = prefetch_origin;
++    g_queue_init(&fill->waiters);
++    fill->heap_index = tracker->ready_heap->len;
++
++    g_tree_insert(tracker->by_lpn, fill, fill);
++    g_ptr_array_add(tracker->ready_heap, fill);
++    fill_heap_sift_up(tracker, fill->heap_index);
++    tracker->count++;
++    if (prefetch_origin) {
++        tracker->prefetch_count++;
++    }
++    tracker->peak = MAX(tracker->peak, tracker->count);
++
++    if (created) {
++        *created = true;
++    }
++    return fill;
++}
++
++CylonCxlPendingFill *cylon_cxl_pending_peek(
++    CylonCxlPendingTracker *tracker)
++{
++    if (!tracker->ready_heap->len) {
++        return NULL;
++    }
++    return g_ptr_array_index(tracker->ready_heap, 0);
++}
++
++static CylonCxlPendingFill *cylon_cxl_pending_pop_head(
++    CylonCxlPendingTracker *tracker)
++{
++    CylonCxlPendingFill *fill;
++    CylonCxlPendingFill *last;
++    size_t length = tracker->ready_heap->len;
++    CylonCxlPendingFill key;
++
++    if (!length) {
++        return NULL;
++    }
++
++    fill = g_ptr_array_index(tracker->ready_heap, 0);
++    last = g_ptr_array_index(tracker->ready_heap, length - 1);
++    g_ptr_array_set_size(tracker->ready_heap, length - 1);
++    if (length > 1) {
++        g_ptr_array_index(tracker->ready_heap, 0) = last;
++        last->heap_index = 0;
++        fill_heap_sift_down(tracker, 0);
++    }
++    fill->heap_index = SIZE_MAX;
++
++    key.lpn = fill->lpn;
++    g_assert(g_tree_remove(tracker->by_lpn, &key));
++    g_assert(tracker->count > 0);
++    tracker->count--;
++    if (fill->prefetch_origin) {
++        g_assert(tracker->prefetch_count > 0);
++        tracker->prefetch_count--;
++    }
++    return fill;
++}
++
++CylonCxlPendingFill *cylon_cxl_pending_pop_ready(
++    CylonCxlPendingTracker *tracker, uint64_t now_ns)
++{
++    CylonCxlPendingFill *fill = cylon_cxl_pending_peek(tracker);
++
++    if (!fill || fill->ready_time_ns > now_ns) {
++        return NULL;
++    }
++    return cylon_cxl_pending_pop_head(tracker);
++}
++
++CylonCxlPendingFill *cylon_cxl_pending_pop_next(
++    CylonCxlPendingTracker *tracker)
++{
++    return cylon_cxl_pending_pop_head(tracker);
++}
++
++uint64_t cylon_cxl_pending_reset_peak(CylonCxlPendingTracker *tracker)
++{
++    uint64_t previous_peak;
++
++    g_assert(tracker != NULL);
++    previous_peak = tracker->peak;
++    tracker->peak = tracker->count;
++    return previous_peak;
++}
++
++void cylon_cxl_pending_add_waiter(CylonCxlPendingFill *fill, void *waiter)
++{
++    g_assert(fill != NULL);
++    g_assert(waiter != NULL);
++    g_queue_push_tail(&fill->waiters, waiter);
++}
++
++void *cylon_cxl_pending_pop_waiter(CylonCxlPendingFill *fill)
++{
++    g_assert(fill != NULL);
++    return g_queue_pop_head(&fill->waiters);
++}
++
++void cylon_cxl_pending_fill_free(CylonCxlPendingFill *fill)
++{
++    g_assert(fill != NULL);
++    g_assert(g_queue_is_empty(&fill->waiters));
++    g_free(fill);
++}
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.h b/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.h
+new file mode 100644
+index 000000000..9650bca34
+--- /dev/null
++++ b/CylonFEMU/hw/femu/cxlssd/cxl-pending-fill.h
+@@ -0,0 +1,50 @@
++#ifndef CYLON_CXL_PENDING_FILL_H
++#define CYLON_CXL_PENDING_FILL_H
++
++#include "qemu/queue.h"
++
++/*
++ * A pending fill is owned exclusively by the single FEMU FTL thread.  The
++ * page is intentionally absent from the resident buffer GTree until
++ * ready_time_ns, so its SPTE remains MMIO while modeled NAND I/O is active.
++ */
++typedef struct CylonCxlPendingFill {
++    uint64_t lpn;
++    uint64_t ready_time_ns;
++    bool dirty;
++    bool prefetch_origin;
++    bool demand_joined;
++    bool slot_reserved;
++    GQueue waiters;
++    size_t heap_index;
++} CylonCxlPendingFill;
++
++typedef struct CylonCxlPendingTracker {
++    GTree *by_lpn;
++    GPtrArray *ready_heap;
++    uint64_t count;
++    uint64_t prefetch_count;
++    uint64_t peak;
++} CylonCxlPendingTracker;
++
++void cylon_cxl_pending_tracker_init(CylonCxlPendingTracker *tracker);
++void cylon_cxl_pending_tracker_destroy(CylonCxlPendingTracker *tracker);
++
++CylonCxlPendingFill *cylon_cxl_pending_lookup(
++    CylonCxlPendingTracker *tracker, uint64_t lpn);
++CylonCxlPendingFill *cylon_cxl_pending_get_or_create(
++    CylonCxlPendingTracker *tracker, uint64_t lpn, uint64_t ready_time_ns,
++    bool prefetch_origin, bool *created);
++CylonCxlPendingFill *cylon_cxl_pending_peek(
++    CylonCxlPendingTracker *tracker);
++CylonCxlPendingFill *cylon_cxl_pending_pop_ready(
++    CylonCxlPendingTracker *tracker, uint64_t now_ns);
++CylonCxlPendingFill *cylon_cxl_pending_pop_next(
++    CylonCxlPendingTracker *tracker);
++uint64_t cylon_cxl_pending_reset_peak(CylonCxlPendingTracker *tracker);
++
++void cylon_cxl_pending_add_waiter(CylonCxlPendingFill *fill, void *waiter);
++void *cylon_cxl_pending_pop_waiter(CylonCxlPendingFill *fill);
++void cylon_cxl_pending_fill_free(CylonCxlPendingFill *fill);
++
++#endif
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.c b/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.c
+new file mode 100644
+index 000000000..69e832d49
+--- /dev/null
++++ b/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.c
+@@ -0,0 +1,109 @@
++#include "qemu/osdep.h"
++
++#include "hw/femu/cxlssd/cxl-request-lifetime.h"
++#include "qemu/atomic.h"
++
++static bool transition(CylonCxlRequestLifetime *lifetime,
++                       CylonCxlRequestState from,
++                       CylonCxlRequestState to)
++{
++    return qatomic_cmpxchg(&lifetime->state, from, to) == from;
++}
++
++void cylon_cxl_request_lifetime_init(CylonCxlRequestLifetime *lifetime,
++                                     uint64_t sequence)
++{
++    g_assert(lifetime != NULL);
++    g_assert(sequence != 0);
++
++    qemu_event_init(&lifetime->completion, false);
++    qatomic_set(&lifetime->refs, 2);
++    qatomic_set(&lifetime->state, CYLON_CXL_REQ_ALLOCATED);
++    lifetime->sequence = sequence;
++}
++
++bool cylon_cxl_request_mark_enqueued(CylonCxlRequestLifetime *lifetime)
++{
++    return transition(lifetime, CYLON_CXL_REQ_ALLOCATED,
++                      CYLON_CXL_REQ_ENQUEUED);
++}
++
++bool cylon_cxl_request_mark_dequeued(CylonCxlRequestLifetime *lifetime)
++{
++    return transition(lifetime, CYLON_CXL_REQ_ENQUEUED,
++                      CYLON_CXL_REQ_DEQUEUED);
++}
++
++bool cylon_cxl_request_complete(CylonCxlRequestLifetime *lifetime,
++                                CylonCxlCompletionHook after_signal,
++                                void *opaque)
++{
++    if (!transition(lifetime, CYLON_CXL_REQ_DEQUEUED,
++                    CYLON_CXL_REQ_COMPLETING)) {
++        return false;
++    }
++
++    /*
++     * The event publishes the request result, but waking a waiter is not an
++     * ownership ACK.  Keep the FTL reference until qemu_event_set() has
++     * returned and the state has advanced to RETIRED.
++     */
++    qemu_event_set(&lifetime->completion);
++    if (after_signal) {
++        after_signal(opaque);
++    }
++
++    return transition(lifetime, CYLON_CXL_REQ_COMPLETING,
++                      CYLON_CXL_REQ_RETIRED);
++}
++
++bool cylon_cxl_request_wait(CylonCxlRequestLifetime *lifetime)
++{
++    uint32_t state;
++
++    qemu_event_wait(&lifetime->completion);
++    state = qatomic_read(&lifetime->state);
++
++    /* The producer can wake before the FTL stores RETIRED. */
++    return state == CYLON_CXL_REQ_COMPLETING ||
++           state == CYLON_CXL_REQ_RETIRED;
++}
++
++bool cylon_cxl_request_put(CylonCxlRequestLifetime *lifetime)
++{
++    uint32_t old_refs = qatomic_fetch_dec(&lifetime->refs);
++
++    g_assert(old_refs == 1 || old_refs == 2);
++    if (old_refs != 1) {
++        return false;
++    }
++
++    g_assert(qatomic_read(&lifetime->refs) == 0);
++    g_assert(qatomic_read(&lifetime->state) == CYLON_CXL_REQ_RETIRED);
++    qemu_event_destroy(&lifetime->completion);
++    return true;
++}
++
++bool cylon_cxl_request_cancel_unpublished(CylonCxlRequestLifetime *lifetime)
++{
++    if (!transition(lifetime, CYLON_CXL_REQ_ENQUEUED,
++                    CYLON_CXL_REQ_CANCELLED)) {
++        return false;
++    }
++
++    /* A failed fixed-size enqueue publishes no ring entry or queue owner. */
++    g_assert(qatomic_read(&lifetime->refs) == 2);
++    qatomic_set(&lifetime->refs, 0);
++    qemu_event_destroy(&lifetime->completion);
++    return true;
++}
++
++uint32_t cylon_cxl_request_state(const CylonCxlRequestLifetime *lifetime)
++{
++    return qatomic_read(&lifetime->state);
++}
++
++uint32_t cylon_cxl_request_refs(const CylonCxlRequestLifetime *lifetime)
++{
++    return qatomic_read(&lifetime->refs);
++}
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.h b/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.h
+new file mode 100644
+index 000000000..131272c08
+--- /dev/null
++++ b/CylonFEMU/hw/femu/cxlssd/cxl-request-lifetime.h
+@@ -0,0 +1,37 @@
++#ifndef CYLON_CXL_REQUEST_LIFETIME_H
++#define CYLON_CXL_REQUEST_LIFETIME_H
++
++#include "qemu/thread.h"
++
++typedef enum CylonCxlRequestState {
++    CYLON_CXL_REQ_ALLOCATED = 1,
++    CYLON_CXL_REQ_ENQUEUED,
++    CYLON_CXL_REQ_DEQUEUED,
++    CYLON_CXL_REQ_COMPLETING,
++    CYLON_CXL_REQ_RETIRED,
++    CYLON_CXL_REQ_CANCELLED,
++} CylonCxlRequestState;
++
++typedef struct CylonCxlRequestLifetime {
++    QemuEvent completion;
++    uint32_t refs;
++    uint32_t state;
++    uint64_t sequence;
++} CylonCxlRequestLifetime;
++
++typedef void (*CylonCxlCompletionHook)(void *opaque);
++
++void cylon_cxl_request_lifetime_init(CylonCxlRequestLifetime *lifetime,
++                                     uint64_t sequence);
++bool cylon_cxl_request_mark_enqueued(CylonCxlRequestLifetime *lifetime);
++bool cylon_cxl_request_mark_dequeued(CylonCxlRequestLifetime *lifetime);
++bool cylon_cxl_request_complete(CylonCxlRequestLifetime *lifetime,
++                                CylonCxlCompletionHook after_signal,
++                                void *opaque);
++bool cylon_cxl_request_wait(CylonCxlRequestLifetime *lifetime);
++bool cylon_cxl_request_put(CylonCxlRequestLifetime *lifetime);
++bool cylon_cxl_request_cancel_unpublished(CylonCxlRequestLifetime *lifetime);
++uint32_t cylon_cxl_request_state(const CylonCxlRequestLifetime *lifetime);
++uint32_t cylon_cxl_request_refs(const CylonCxlRequestLifetime *lifetime);
++
++#endif
+diff --git a/CylonFEMU/hw/femu/cxlssd/cxlssd.c b/CylonFEMU/hw/femu/cxlssd/cxlssd.c
+index cfbf87a09..c2e4d8096 100644
+--- a/CylonFEMU/hw/femu/cxlssd/cxlssd.c
++++ b/CylonFEMU/hw/femu/cxlssd/cxlssd.c
+@@ -1,47 +1,93 @@
+ #include "../nvme.h"
+ #include "../bbssd/ftl.h"
+ #include "../kvm_ext.h"
++#include <inttypes.h>
++#include "qemu/main-loop.h"
+ FILE *mem_acc_log_file;
++static uint64_t cxl_request_sequence;
+ 
+-static void cxlssd_init_ctrl_str(FemuCtrl *n)
+-{
+-    static int fsid_vcxlssd = 0;
+-    const char *vcxlssdssd_mn = "FEMU CXL-SSD Controller";
+-    const char *vcxlssdssd_sn = "vSSD";
++typedef enum CxlEnqueueResult {
++    CXL_ENQUEUE_OK,
++    CXL_ENQUEUE_CLOSED,
++    CXL_ENQUEUE_FULL,
++} CxlEnqueueResult;
+ 
+-    nvme_set_ctrl_name(n, vcxlssdssd_mn, vcxlssdssd_sn, &fsid_vcxlssd);
+-}
++static struct cxl_req *cxl_request_new(int command, lpn_t lpn,
++                                       uint64_t start_time,
++                                       bool map_digest_requested)
++{
++    struct cxl_req *request = g_new0(struct cxl_req, 1);
++    uint64_t sequence = qatomic_fetch_inc(&cxl_request_sequence) + 1;
+ 
++    if (sequence == 0) {
++        femu_err("CXL request sequence wrapped\n");
++        abort();
++    }
+ 
+-static int cmp_pri(pqueue_pri_t next, pqueue_pri_t curr)
+-{
+-    return (next > curr);
++    request->ncmd.type = USER_IO;
++    request->ncmd.cmd = command;
++    request->ncmd.stime = start_time;
++    request->lpn = lpn;
++    request->expire_time = start_time;
++    request->map_digest_requested = map_digest_requested;
++    cylon_cxl_request_lifetime_init(&request->lifetime, sequence);
++    return request;
+ }
+ 
+-static pqueue_pri_t get_pri(void *a)
++static CxlEnqueueResult cxl_request_try_enqueue(FemuCtrl *n,
++                                                struct cxl_req *request)
+ {
+-    return ((struct cxl_req *)a)->expire_time;
+-}
++    bool accepting;
++    int rc;
+ 
+-static void set_pri(void *a, pqueue_pri_t pri)
+-{
+-    ((struct cxl_req *)a)->expire_time = pri;
+-}
++    if (!cylon_cxl_request_mark_enqueued(&request->lifetime)) {
++        femu_err("CXL request publish state differs: seq=%" PRIu64
++                 " state=%u\n", request->lifetime.sequence,
++                 cylon_cxl_request_state(&request->lifetime));
++        abort();
++    }
+ 
+-static size_t get_pos(void *a)
+-{
+-    return ((struct cxl_req *)a)->pos;
++    /* Serialize request publication with the shutdown admission gate. */
++    qemu_mutex_lock(&n->cxl_req_gate);
++    accepting = n->cxl_accept_requests;
++    rc = accepting ?
++        femu_ring_enqueue(n->cxl_req, (void *)&request, 1) : 0;
++    qemu_mutex_unlock(&n->cxl_req_gate);
++
++    if (rc != 1) {
++        if (accepting) {
++            femu_err("CXL request enqueue failed: seq=%" PRIu64
++                     " ret=%d\n", request->lifetime.sequence, rc);
++        }
++        if (!cylon_cxl_request_cancel_unpublished(&request->lifetime)) {
++            femu_err("CXL request cancellation state differs\n");
++            abort();
++        }
++        g_free(request);
++        return accepting ? CXL_ENQUEUE_FULL : CXL_ENQUEUE_CLOSED;
++    }
++    return CXL_ENQUEUE_OK;
+ }
+ 
+-static void set_pos(void *a, size_t pos)
++static void cxlssd_init_ctrl_str(FemuCtrl *n)
+ {
+-    ((struct cxl_req *)a)->pos = pos;
++    static int fsid_vcxlssd = 0;
++    const char *vcxlssdssd_mn = "FEMU CXL-SSD Controller";
++    const char *vcxlssdssd_sn = "vSSD";
++
++    nvme_set_ctrl_name(n, vcxlssdssd_mn, vcxlssdssd_sn, &fsid_vcxlssd);
+ }
+ 
+ 
+ /* cxlssd <= [bb <=> black-box] */
+ static void cxlssd_init(FemuCtrl *n, Error **errp)
+ {
++    n->cxlssd_initialized = false;
++    if (!n->cxl_nextn_max_inflight) {
++        error_setg(errp, "cxl_nextn_max_inflight must be nonzero");
++        return;
++    }
++
+     femu_kvm_log_init();
+ 
+     struct ssd *ssd = n->ssd = g_malloc0(sizeof(struct ssd));
+@@ -54,26 +100,19 @@ static void cxlssd_init(FemuCtrl *n, Error **errp)
+     femu_debug("Starting FEMU in CXL-SSD mode ...\n");
+     
+     /* init queue */
++    qemu_mutex_init(&n->cxl_req_gate);
++    n->cxl_accept_requests = true;
+     n->cxl_req = femu_ring_create(FEMU_RING_TYPE_MP_SC, FEMU_MAX_INF_REQS);
+     if (!n->cxl_req) {
+         femu_err("Failed to create ring (n->cxl_req) ...\n");
+         abort();
+     }
+-    n->cxl_resp = femu_ring_create(FEMU_RING_TYPE_MP_SC, FEMU_MAX_INF_REQS);
+-    if (!n->cxl_resp) {
+-        femu_err("Failed to create ring (n->cxl_resp) ...\n");
+-        abort();
+-    }
+-    n->cxl_pq = pqueue_init(FEMU_MAX_INF_REQS, cmp_pri, get_pri, set_pri, get_pos, set_pos);
+-    if (!n->cxl_pq) {
+-        femu_err("Failed to create pqueue (n->cxl_pq) ...\n");
+-        abort();
+-    }
+     
+     femu_kvm_set_user_memory_region(n);
+     ssd_init(n);
++    n->cxlssd_initialized = true;
+ 
+-    mem_acc_log_file = fopen("/home/necsst/cxlssd_log.txt", "w+");
++    mem_acc_log_file = fopen("cxlssd_log.txt", "w+");
+ 
+     n->io_logfile = NULL;//fopen("/home/necsst/cxlssd_io.log", "w+");
+     n->lognum = 0;
+@@ -81,14 +120,20 @@ static void cxlssd_init(FemuCtrl *n, Error **errp)
+ 
+ static void cxlssd_exit(FemuCtrl *n)
+ {
++    if (!n->cxlssd_initialized) {
++        return;
++    }
+ 
+-    femu_ring_free(n->cxl_req);
+-    femu_ring_free(n->cxl_resp);
+-
+-    pqueue_free(n->cxl_pq);
+-
+-    femu_kvm_del_user_memory_region(n);
++    /* Close publication, then drain all producers/fills before teardown. */
++    qemu_mutex_lock(&n->cxl_req_gate);
++    n->cxl_accept_requests = false;
++    qemu_mutex_unlock(&n->cxl_req_gate);
++    nvme_quiesce_pollers(n);
+     ssd_reset(n);
++    femu_kvm_del_user_memory_region(n);
++    femu_ring_free(n->cxl_req);
++    n->cxlssd_initialized = false;
++    qemu_mutex_destroy(&n->cxl_req_gate);
+ }
+ 
+ static void cxlssd_flip(FemuCtrl *n, NvmeCmd *cmd)
+@@ -169,125 +214,42 @@ static uint16_t cxlssd_admin_cmd(FemuCtrl *n, NvmeCmd *cmd)
+ 
+ static void wait_for_buf_update(FemuCtrl *n, uint64_t addr, int c)
+ {   
+-    int rc;
++    bool had_bql;
+     uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+     lpn_t lpn = addr >> 12;
+-    
+-    struct nand_cmd cmd = (struct nand_cmd) {
+-        .type = USER_IO,
+-        .cmd = c,
+-        .stime = now,
+-    };
+-
+-    struct cxl_req creq = (struct cxl_req) {
+-        .ncmd = &cmd,
+-        .lpn = lpn,
+-        .expire_time = now,
+-    };
+-
+-    struct cxl_req *myreq = malloc(sizeof(struct cxl_req));
+-    memcpy(myreq, &creq, sizeof(struct cxl_req));
+-    // &creq;
+-    struct cxl_req *req = NULL;
++    struct cxl_req *myreq = cxl_request_new(c, lpn, now, false);
+ 
+-    /* send requesst*/
+-    // qemu_mutex_lock(&n->mutex);
+-    rc = femu_ring_enqueue(n->cxl_req, (void *)&myreq, 1);
+-    // qemu_mutex_unlock(&n->mutex);
+-    if (rc != 1) {
+-        femu_err("enqueue failed, ret=%d\n", rc);
++    /* Send the request to the single FTL consumer. */
++    if (cxl_request_try_enqueue(n, myreq) != CXL_ENQUEUE_OK) {
++        femu_err("demand CXL request queue is unavailable\n");
++        abort();
+     }
+-    
+-    pqueue_t *pq = n->cxl_pq;
+-    struct rte_ring *rp = n->cxl_resp;
+-    bool recvd = false;
+ 
+-    
+-    // if (qemu_mutex_trylock(&n->mutex)) {
+-    //     qemu_mutex_unlock(&n->mutex);
+-    // }
+-    // else {
+-    //     femu_err("[tid %d]: Failed to lock mutex, cannot wait for buf update\n", gettid());
+-    // }
+-
+-
+-    // while (!recvd) {
+-    //     /* flush response Q */
+-    //     while (true) {
+-    //         qemu_mutex_lock(&n->mutex);
+-    //         if (femu_ring_count(rp) == 0) {
+-    //             qemu_mutex_unlock(&n->mutex);
+-    //             break;
+-    //         }
+-
+-    //         req = NULL;
+-    //         rc = femu_ring_dequeue(rp, (void *)&req, 1);
+-    //         if (rc != 1) {
+-    //             femu_err("dequeue from to_poller request failed\n");
+-    //         }
+-    //         assert(req);
+-    
+-    //         pqueue_insert(pq, req);
+-    //         qemu_mutex_unlock(&n->mutex);
+-    //     }
+-
+-    //     /* Wait for my response */
+-    //     while (true) {
+-            
+-    //         qemu_mutex_lock(&n->mutex);
+-    //         req = pqueue_peek(pq);
+- 
+-    //         if (myreq != req) {
+-    //             qemu_mutex_unlock(&n->mutex);
+-    //             continue;
+-    //         }
+-            
+-    //         recvd = true;
+-    //         pqueue_pop(pq);
+-    //         qemu_mutex_unlock(&n->mutex);
+-            
+-    //         do {
+-    //             now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);  
+-    //         } while(now < req->expire_time);
+-
+-    //         break;
+-    //     }
+-    // }
+-    
+-
+-    while (!recvd) {
+-        /* flush response Q */
+-        while (femu_ring_count(rp)) {
+-            
+-            req = NULL;
+-            rc = femu_ring_dequeue(rp, (void *)&req, 1);
+-            if (rc != 1) {
+-                femu_err("dequeue from to_poller request failed\n");
+-            }
+-            assert(req);
+-    
+-            pqueue_insert(pq, req);
+-        }
+-
+-        /* Wait for my response */
+-        while ((req = pqueue_peek(pq))) {
+-            if (myreq != req) {
+-                continue;
+-            }
+-            
+-            recvd = true;
+-            pqueue_pop(pq);
+-            do {
+-                now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);  
+-            } while(now < req->expire_time);
+-
+-            // printf("addr 0x%lx, start: %ld, end: %ld, duration: %ld, actual: %ld\n", addr, creq.expire_time, req->expire_time, req->expire_time-creq.expire_time, now-creq.expire_time);
+-            break;
+-        }
++    /*
++     * Each producer waits only for its own request.  The FTL signals this
++     * event only after the pending fill is resident and its Direct SPTE has
++     * been published.
++     *
++     * KVM MMIO enters this callback with the BQL held.  Do not retain that
++     * global lock while waiting: doing so would serialize vCPUs and hide
++     * channel/LUN parallelism.  Request publication and the post-wait backing
++     * read remain under the caller's original BQL scope.
++     */
++    had_bql = qemu_mutex_iothread_locked();
++    if (had_bql) {
++        qemu_mutex_unlock_iothread();
++    }
++    if (!cylon_cxl_request_wait(&myreq->lifetime)) {
++        femu_err("CXL request wait state differs: seq=%" PRIu64
++                 " state=%u\n", myreq->lifetime.sequence,
++                 cylon_cxl_request_state(&myreq->lifetime));
++        abort();
++    }
++    if (had_bql) {
++        qemu_mutex_lock_iothread();
+     }
+-    
+ 
+-    free(myreq);
++    cylon_cxl_req_put(myreq);
+ }
+ 
+ // #include <execinfo.h>
+@@ -312,7 +274,9 @@ static MemTxResult cxlssd_mem_read(void *opaque, uint64_t addr, uint64_t *data,
+     // }
+ 
+     FemuCtrl *n = (FemuCtrl*)opaque;
++    struct buffer *buffer = &n->ssd->dram_buffer;
+     assert(addr < n->mbe->size);
++    qatomic_inc(&buffer->cxl_mmio_read_callbacks);
+     // qemu_mutex_lock(&n->mutex);
+     // printf("[tid %d] read 0x%lx, size: %u\n", gettid(), addr, size);
+     // if (cnt < 10) {
+@@ -330,7 +294,6 @@ static MemTxResult cxlssd_mem_read(void *opaque, uint64_t addr, uint64_t *data,
+     // void *backend_addr = n->mbe->buf_space + addr;
+     // lpn_t lpn = addr >> 12;
+ 
+-    memcpy(data, backend_addr, size);
+     // uint64_t result = 0;
+     // for (unsigned i = 0; i < size; ++i) {
+     //     result |= ((uint64_t)((uint8_t *)backend_addr)[i]) << (i * 8);
+@@ -348,8 +311,13 @@ static MemTxResult cxlssd_mem_read(void *opaque, uint64_t addr, uint64_t *data,
+     //     return MEMTX_OK;
+     // }
+ 
+-    if(!n->cxl_skip_ftl)
++    if (!n->cxl_skip_ftl) {
+         wait_for_buf_update(n, addr, CXL_READ);
++    } else {
++        qatomic_inc(&buffer->cxl_skip_ftl_bypasses);
++    }
++    /* Do not expose backing data before the modeled fill has completed. */
++    memcpy(data, backend_addr, size);
+     // qemu_mutex_unlock(&n->mutex);
+     return MEMTX_OK;
+ }
+@@ -414,62 +382,57 @@ static MemTxResult cxlssd_mem_write(void *opaque, uint64_t addr, uint64_t data,
+ }
+ 
+ #ifdef LSA_TROLL
+-static void req_ftl(FemuCtrl *n, int c)
++static void req_ftl(FemuCtrl *n, int c, CylonFtlMapDigest *map_digest)
+ {   
+-    int rc;
+-    struct nand_cmd cmd = (struct nand_cmd) {
+-        .type = USER_IO,
+-        .cmd = c,
+-        .stime = 0,
+-    };
+-    
+-    struct cxl_req creq = (struct cxl_req) {
+-        .ncmd = &cmd,
+-        .lpn = 0,
+-        .expire_time = 0,
+-    };
+-    
+-    struct cxl_req *myreq = &creq;
+-    struct cxl_req *req = NULL;
++    struct cxl_req *myreq = cxl_request_new(c, 0, 0,
++                                            map_digest != NULL);
+ 
+-    /* send requesst*/
+-    rc = femu_ring_enqueue(n->cxl_req, (void *)&myreq, 1);
+-    if (rc != 1) {
+-        femu_err("enqueue failed, ret=%d\n", rc);
++    /* Send the control request and wait for the FTL-side barrier. */
++    if (cxl_request_try_enqueue(n, myreq) != CXL_ENQUEUE_OK) {
++        femu_err("CXL control request queue is unavailable\n");
++        abort();
++    }
++    if (!cylon_cxl_request_wait(&myreq->lifetime)) {
++        femu_err("CXL control wait state differs: seq=%" PRIu64
++                 " state=%u\n", myreq->lifetime.sequence,
++                 cylon_cxl_request_state(&myreq->lifetime));
++        abort();
+     }
+ 
+-    pqueue_t *pq = n->cxl_pq;
+-    struct rte_ring *rp = n->cxl_resp;
+-    bool recvd = false;
+-
+-    while (!recvd) {
+-        /* flush response Q */
+-        while (femu_ring_count(rp)) {
+-            req = NULL;
+-            rc = femu_ring_dequeue(rp, (void *)&req, 1);
+-            if (rc != 1) {
+-                femu_err("dequeue from to_poller request failed\n");
+-            }
+-            assert(req);
+-            
+-            pqueue_insert(pq, req);
+-        }
++    if (map_digest) {
++        *map_digest = myreq->map_digest;
++    }
++    cylon_cxl_req_put(myreq);
++}
++#endif
+ 
+-        /* Wait for my response */
+-        while ((req = pqueue_peek(pq))) {
+-            if (myreq != req)
+-                continue;
++static const char policy_str[5][10] = {
++    "NONE", "LIFO", "FIFO", "CLOCK", "S3FIFO"
++};
+ 
+-            recvd = true;
+-            pqueue_pop(pq);
+-            break;
+-        }
++static void format_buffer_way(const struct buffer *buffer, char *text,
++                              size_t text_size)
++{
++    if (buffer->way == WAY_FULL) {
++        snprintf(text, text_size, "full");
++    } else {
++        snprintf(text, text_size, "%u", 1U << buffer->way);
+     }
+ }
+-#endif
+ 
+-char policy_str[5][10] = {"NONE", "LIFO", "FIFO", "CLOCK", "S3FIFO"};
+-#define PRINT_BUFFER_POLICY fprintf(f,"NAND size: %d MB, Buffer size: %d MB, eviction: %s, prefetch: %d, way: %d, == %ld ==\n", n->memsz, n->bufsz, buffer->policy<POLICY_MAX? policy_str[buffer->policy]:"INVALID", buffer->degree, 1 << buffer->way, offset)
++static void print_buffer_policy(FILE *stream, const FemuCtrl *n,
++                                const struct buffer *buffer, uint64_t offset)
++{
++    char way[32];
++    format_buffer_way(buffer, way, sizeof(way));
++    fprintf(stream,
++            "NAND size: %u MB, Buffer size: %u MB, eviction: %s, "
++            "prefetch: %d, way: %s, == %" PRIu64 " ==\n",
++            n->memsz, n->bufsz,
++            buffer->policy < POLICY_MAX ?
++                policy_str[buffer->policy] : "INVALID",
++            buffer->degree, way, offset);
++}
+ 
+ 
+ static FILE *f = NULL;
+@@ -481,54 +444,220 @@ static uint16_t get_lsa(struct FemuCtrl *n, void *buf, uint64_t size, uint64_t o
+     
+     char new_logfilename[100];
+     uint64_t time;
+-    f = fopen("/home/necsst/cxlssd_buffer.txt", "a+");
++    f = fopen("cxlssd_buffer.txt", "a+");
+     assert(f != NULL);
+     struct buffer *buffer = &n->ssd->dram_buffer;
+     switch(size) {
+-    case 1://print hit/miss count
+-        // req_ftl(n, BUF_PRINT_STAT);
+-        fprintf(f,"NAND size: %d MB, Buffer size: %d MB, eviction: %s, prefetch: %d, way: %d, == %ld ==\n", n->memsz, n->bufsz, buffer->policy<POLICY_MAX? policy_str[buffer->policy]:"INVALID", buffer->degree, 1 << buffer->way, offset);
+-        fprintf(f,"Entry cnt: %ld/%ld\n", buffer->entry_cnt, buffer->size);
+-        fprintf(f,"Buffer read: %lu hit/ %lu miss\n", buffer->read_hit, buffer->read_miss);
+-        fprintf(f,"Buffer write: %lu hit/ %lu miss\n", buffer->write_hit, buffer->write_miss);
++    case 1: { //print hit/miss count
++        CylonFtlMapDigest map_digest;
++        uint64_t mmio_read_callbacks;
++        uint64_t skip_ftl_bypasses;
++        uint64_t mapped_nand_reads;
++        uint64_t unmapped_read_alloc_writes;
++        uint64_t modeled_nand_wait_ns;
++        uint64_t pending_demand_joins;
++        uint64_t pending_fill_completions;
++        uint64_t pending_inflight_peak;
++        uint64_t pending_current;
++        uint64_t prefetch_scheduled;
++        uint64_t prefetch_completed;
++        uint64_t prefetch_nand_reads;
++        uint64_t prefetch_modeled_nand_wait_ns;
++        uint64_t prefetch_resident_skips;
++        uint64_t prefetch_inflight_deduplicated;
++        uint64_t prefetch_invalid_skips;
++        uint64_t prefetch_unmapped_skips;
++        uint64_t prefetch_inflight_cap_drops;
++        uint64_t prefetch_slot_reservation_misses;
++        uint64_t demand_joined_prefetch_fill;
++        uint64_t tlb_batch_pages;
++        uint64_t tlb_batch_flushes;
++        uint64_t tlb_batch_windows;
++
++        req_ftl(n, BUF_PRINT_STAT, NULL);
++        if (n->cxl_stats_map_digest) {
++            req_ftl(n, FTL_MAP_DIGEST, &map_digest);
++        }
++        mmio_read_callbacks =
++            qatomic_xchg(&buffer->cxl_mmio_read_callbacks, 0);
++        skip_ftl_bypasses =
++            qatomic_xchg(&buffer->cxl_skip_ftl_bypasses, 0);
++        mapped_nand_reads =
++            qatomic_xchg(&buffer->cxl_mapped_nand_reads, 0);
++        unmapped_read_alloc_writes =
++            qatomic_xchg(&buffer->cxl_unmapped_read_alloc_writes, 0);
++        modeled_nand_wait_ns =
++            qatomic_xchg(&buffer->cxl_modeled_nand_wait_ns, 0);
++        pending_demand_joins =
++            qatomic_xchg(&buffer->cxl_pending_demand_joins, 0);
++        pending_fill_completions =
++            qatomic_xchg(&buffer->cxl_pending_fill_completions, 0);
++        pending_inflight_peak =
++            qatomic_xchg(&buffer->cxl_pending_inflight_peak, 0);
++        prefetch_scheduled =
++            qatomic_xchg(&buffer->cxl_prefetch_scheduled, 0);
++        prefetch_completed =
++            qatomic_xchg(&buffer->cxl_prefetch_completed, 0);
++        prefetch_nand_reads =
++            qatomic_xchg(&buffer->cxl_prefetch_nand_reads, 0);
++        prefetch_modeled_nand_wait_ns = qatomic_xchg(
++            &buffer->cxl_prefetch_modeled_nand_wait_ns, 0);
++        prefetch_resident_skips =
++            qatomic_xchg(&buffer->cxl_prefetch_resident_skips, 0);
++        prefetch_inflight_deduplicated = qatomic_xchg(
++            &buffer->cxl_prefetch_inflight_deduplicated, 0);
++        prefetch_invalid_skips =
++            qatomic_xchg(&buffer->cxl_prefetch_invalid_skips, 0);
++        prefetch_unmapped_skips =
++            qatomic_xchg(&buffer->cxl_prefetch_unmapped_skips, 0);
++        prefetch_inflight_cap_drops = qatomic_xchg(
++            &buffer->cxl_prefetch_inflight_cap_drops, 0);
++        prefetch_slot_reservation_misses = qatomic_xchg(
++            &buffer->cxl_prefetch_slot_reservation_misses, 0);
++        demand_joined_prefetch_fill = qatomic_xchg(
++            &buffer->cxl_demand_joined_prefetch_fill, 0);
++        tlb_batch_pages =
++            qatomic_xchg(&buffer->cxl_tlb_batch_pages, 0);
++        tlb_batch_flushes =
++            qatomic_xchg(&buffer->cxl_tlb_batch_flushes, 0);
++        tlb_batch_windows =
++            qatomic_xchg(&buffer->cxl_tlb_batch_windows, 0);
++        pending_current = qatomic_read(&buffer->cxl_pending_current);
++        if (pending_current != 0) {
++            femu_err("CXL stats barrier left %" PRIu64
++                     " pending fills\n", pending_current);
++            abort();
++        }
++        print_buffer_policy(f, n, buffer, offset);
++        fprintf(f,"Entry cnt: %" PRIu64 "/%" PRIu64 "\n",
++                buffer->entry_cnt, buffer->size);
++        fprintf(f,"Buffer read: %" PRIu64 " hit/ %" PRIu64 " miss\n",
++                buffer->read_hit, buffer->read_miss);
++        fprintf(f,"Buffer write: %" PRIu64 " hit/ %" PRIu64 " miss\n",
++                buffer->write_hit, buffer->write_miss);
++        fprintf(f,"Buffer ops: %" PRIu64 " insert/ %" PRIu64 " evict\n",
++                buffer->ins_cnt, buffer->evict_cnt);
++        fprintf(f,"Victim LPNs (%" PRIu64 " captured, %" PRIu64 " dropped):",
++                buffer->victim_trace_count, buffer->victim_trace_dropped);
++        for (uint64_t i = 0; i < buffer->victim_trace_count; i++) {
++            fprintf(f," %" PRIu64, buffer->victim_trace[i]);
++        }
++        fprintf(f,"\n");
++        fprintf(f,
++                "CXL path: mmio_read_callbacks=%" PRIu64
++                " skip_ftl_bypasses=%" PRIu64
++                " mapped_nand_reads=%" PRIu64
++                " unmapped_read_alloc_writes=%" PRIu64
++                " modeled_nand_wait_ns=%" PRIu64 "\n",
++                mmio_read_callbacks, skip_ftl_bypasses,
++                mapped_nand_reads, unmapped_read_alloc_writes,
++                modeled_nand_wait_ns);
++        fprintf(f,
++                "CXL pending fill: demand_joins=%" PRIu64
++                " completions=%" PRIu64 " inflight_peak=%" PRIu64
++                " pending=%" PRIu64 "\n",
++                pending_demand_joins, pending_fill_completions,
++                pending_inflight_peak, pending_current);
++        fprintf(f,
++                "CXL Next-N async: scheduled=%" PRIu64
++                " completed=%" PRIu64 " nand_reads=%" PRIu64
++                " modeled_nand_wait_ns=%" PRIu64
++                " demand_joins=%" PRIu64 "\n",
++                prefetch_scheduled, prefetch_completed,
++                prefetch_nand_reads, prefetch_modeled_nand_wait_ns,
++                demand_joined_prefetch_fill);
++        fprintf(f,
++                "CXL Next-N skips: resident=%" PRIu64
++                " inflight=%" PRIu64 " invalid=%" PRIu64
++                " unmapped=%" PRIu64 " inflight_cap=%" PRIu64
++                " slot_reservation=%" PRIu64 "\n",
++                prefetch_resident_skips, prefetch_inflight_deduplicated,
++                prefetch_invalid_skips, prefetch_unmapped_skips,
++                prefetch_inflight_cap_drops,
++                prefetch_slot_reservation_misses);
++        fprintf(f,
++                "CXL TLB batch: pages=%" PRIu64 " flushes=%" PRIu64
++                " windows=%" PRIu64 "\n",
++                tlb_batch_pages, tlb_batch_flushes, tlb_batch_windows);
++        /* Optional legacy verification; paper06 explicitly disables it. */
++        if (n->cxl_stats_map_digest) {
++            fprintf(f,
++                "FTL mapping digest: schema=%s sha256=%s"
++                " lpn_count=%" PRIu64 " mapped=%" PRIu64
++                " unmapped=%" PRIu64 " ppa_bytes=%u\n",
++                CYLON_FTL_MAP_DIGEST_SCHEMA, map_digest.sha256,
++                map_digest.lpn_count, map_digest.mapped_count,
++                map_digest.unmapped_count,
++                CYLON_FTL_MAP_DIGEST_PPA_BYTES);
++        } else {
++            fprintf(f, "FTL mapping digest: disabled (no mapping scan)\n");
++        }
+         buffer->ins_cnt = buffer->evict_cnt = buffer->read_hit = buffer->read_miss = buffer->write_hit = buffer->write_miss = 0;
++        buffer->victim_trace_count = 0;
++        buffer->victim_trace_dropped = 0;
+ 
+         break;
++    }
+     case 2://flush buffer
+         printf("flush buffer ");
+-        req_ftl(n, BUF_CLEAR);
++        req_ftl(n, BUF_CLEAR, NULL);
+         // printf("done\n");
+         break;
+-    case 3: //set way
++    case 3: { //set way
+         // fprintf(f,"====================\n\n");
++        if (offset > WAY_FULL) {
++            fprintf(f, "[Set way rejected] invalid way code: %" PRIu64 "\n",
++                    offset);
++            break;
++        }
++        /*
++         * Runtime way changes are debug-only and must be issued while no
++         * workload is running.  Drain earlier FTL requests before replacing
++         * the set array.
++         */
++        req_ftl(n, BUF_PRINT_STAT, NULL);
++        femu_kvm_spte_batch_begin();
+         buffer_clear(buffer);
++        femu_kvm_spte_batch_end(NULL, NULL);
+         buffer_destroy_set(buffer);
+ 
+         buffer->way = offset;
+         buffer_init_set(buffer);
+-        fprintf(f,"[Set way] eviction: %s, prefetch: %d, way: %d\n", buffer->policy==LIFO? "LIFO":"FIFO", buffer->degree, 1 << buffer->way);
++        char way[32];
++        format_buffer_way(buffer, way, sizeof(way));
++        fprintf(f,"[Set way] eviction: %s, prefetch: %d, way: %s\n",
++                buffer->policy < POLICY_MAX ?
++                    policy_str[buffer->policy] : "INVALID",
++                buffer->degree, way);
+ 
+         break;
++    }
+     case 5: //set prefetch degree
++        if (offset > UINT8_MAX) {
++            fprintf(f, "[Set degree rejected] value too large: %" PRIu64
++                       "\n", offset);
++            break;
++        }
+         buffer->degree = offset;
++        n->prefetch_degree = offset;
+         fprintf(f,"[Set degree] \n\t");
+-        PRINT_BUFFER_POLICY;
++        print_buffer_policy(f, n, buffer, offset);
+         break;
+     case 7: //set prefetch stride
+         buffer->stride = offset;
+         fprintf(f,"[Set stride] \n\t");
+-        PRINT_BUFFER_POLICY;
++        print_buffer_policy(f, n, buffer, offset);
+         break;
+     case 9:
+         // femu_kvm_spte_clear_mmio_flag(0x1200, (uint64_t)(n->mbe->logical_space) + (0x1200<<12));
+         printf("turn on ioctl flag set\n");
+-        req_ftl(n, BUF_CLEAR);
++        req_ftl(n, BUF_CLEAR, NULL);
+         ioctl_flag = true;
+         break;
+     case 11:
+         // femu_kvm_spte_set_mmio_flag(0x1200, (uint64_t)(n->mbe->logical_space) + (0x1200<<12));
+         printf("turn off ioctl flag set\n");
+-        req_ftl(n, BUF_CLEAR);
++        req_ftl(n, BUF_CLEAR, NULL);
+         ioctl_flag = false;
+         break;
+     
+@@ -659,4 +788,3 @@ int nvme_register_cxlssd(FemuCtrl *n)
+     };
+     return 0;
+ }
+-
+diff --git a/CylonFEMU/hw/femu/femu.c b/CylonFEMU/hw/femu/femu.c
+index 8637788c3..5c6e8e3e0 100644
+--- a/CylonFEMU/hw/femu/femu.c
++++ b/CylonFEMU/hw/femu/femu.c
+@@ -572,14 +572,26 @@ static void femu_realize(PCIDevice *pci_dev, Error **errp)
+     }
+ }
+ 
+-static void nvme_destroy_poller(FemuCtrl *n)
++void nvme_quiesce_pollers(FemuCtrl *n)
+ {
+     int i;
+-    femu_debug("Destroying NVMe poller !!\n");
+ 
++    if (n->pollers_joined) {
++        return;
++    }
++    qatomic_set(&n->poller_on, false);
+     for (i = 1; i <= n->nr_pollers; i++) {
+         qemu_thread_join(&n->poller[i]);
+     }
++    n->pollers_joined = true;
++}
++
++static void nvme_destroy_poller(FemuCtrl *n)
++{
++    int i;
++    femu_debug("Destroying NVMe poller !!\n");
++
++    nvme_quiesce_pollers(n);
+ 
+     for (i = 1; i <= n->nr_pollers; i++) {
+         pqueue_free(n->pq[i]);
+@@ -625,6 +637,10 @@ static Property femu_props[] = {
+     DEFINE_PROP_UINT8("prefetch_degree", FemuCtrl, prefetch_degree, 0),
+     DEFINE_PROP_UINT8("buffer_way", FemuCtrl, buffer_way, 0),
+     DEFINE_PROP_UINT8("cxl_skip_ftl", FemuCtrl, cxl_skip_ftl, 0),
++    DEFINE_PROP_UINT32("cxl_nextn_max_inflight", FemuCtrl,
++                       cxl_nextn_max_inflight, 4096),
++    DEFINE_PROP_BOOL("cxl-stats-map-digest", FemuCtrl,
++                     cxl_stats_map_digest, true),
+     // DEFINE_PROP_UINT64("base_gpa", FemuCtrl, base_gpa, 0),
+     DEFINE_PROP_UINT32("namespaces", FemuCtrl, num_namespaces, 1),
+     DEFINE_PROP_UINT32("queues", FemuCtrl, nr_io_queues, 8),
+diff --git a/CylonFEMU/hw/femu/kvm_ext.c b/CylonFEMU/hw/femu/kvm_ext.c
+index 687e486d9..0257b6ba5 100644
+--- a/CylonFEMU/hw/femu/kvm_ext.c
++++ b/CylonFEMU/hw/femu/kvm_ext.c
+@@ -11,6 +11,12 @@ struct kvm_userspace_memory_region mem;
+ 
+ static bool init = false;
+ 
++static struct {
++    bool active;
++    uint64_t pages;
++    uint64_t flushes;
++} spte_batch;
++
+ FILE *pagemap = NULL;
+ FemuCtrl *femu = NULL;
+ 
+@@ -71,55 +77,122 @@ static inline u64 dualslot_get_leaf_spt_idx(u64 lpn)
+ 	return (lpn * sizeof(u64*)) >> (MAX_ORDER + PAGE_SHIFT);
+ }
+ 
+-static int kvm_set_spte_flag(uint64_t gfn, lpn_t lpn, uint64_t flag)
++/*
++ * KVM_SET_SPTE_FLAG with flag == 0 is the only userspace ABI that this
++ * file can use to synchronously invalidate a hardware translation.  The
++ * custom kernel currently falls back to a VM-wide shootdown on bare-metal
++ * Intel, but the ABI promises only the single GFN passed in data.gpa.
++ * The paper06 compatibility profile uses this for every transition,
++ * including transitions inside a grouped FTL accounting window.
++ */
++static int kvm_flush_spte_tlb(uint64_t gfn, lpn_t lpn)
+ {
+-    int r = -1;
+-    uint64_t now__;
+-
+     struct kvm_set_spte_flag data = (struct kvm_set_spte_flag) {
+-        .gpa = gfn <<12,
+-        .flag = flag,
++        .gpa = gfn << PAGE_SHIFT,
++        .flag = 0,
+         .lpn = lpn,
+     };
+-
+     struct CPUState *cpu = qemu_get_cpu(0);
+-    assert(cpu);
+-    // printf("FEMU kvm_vcpu_ioctl (%lx, %lx, %lx)", gfn, uaddr, flag);
+-    
+-    now__ = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+-    r = kvm_vcpu_ioctl(cpu, KVM_SET_SPTE_FLAG, &data);
+-    now__ = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - now__;
+-    // fprintf(kvm_ioctl_log_file, "%ld ",now__);
+-    
+-    // if (r != 0) printf("[%lx,%d] ", gfn, r);
+-    if (r != 0)
+-        printf("[%s] gfn:%lx error[%d]\n",__func__, gfn, r);
+-    // else
+-    //     printf("%s: %lx done\n",__func__, gfn);
++    int ret;
++
++    if (!cpu) {
++        return -ENODEV;
++    }
+ 
+-    return r==0?1:0;
++    ret = kvm_vcpu_ioctl(cpu, KVM_SET_SPTE_FLAG, &data);
++    return ret;
+ }
+ 
+ #define DIRECT_MASK  0x600000000000977
+ #define MMIO_MASK  0x0000000586
+ 
+-static u64* dualslot_get_sptep(u64 lpn)
++static void spte_fail_closed(const char *operation, uint64_t gfn, lpn_t lpn,
++                             int error)
+ {
+-    if (init == false) {
+-        printf("%s spt not initialized\n", __func__);
+-        abort();
+-        // init_spt(mem);
+-        // init = true;
++    if (error < 0) {
++        femu_err("%s failed for gfn=0x%" PRIx64 ", lpn=0x%" PRIx64
++                 ": %s (%d); stopping to avoid a stale direct mapping\n",
++                 operation, gfn, lpn, strerror(-error), error);
++    } else {
++        femu_err("%s failed for gfn=0x%" PRIx64 ", lpn=0x%" PRIx64
++                 "; stopping to avoid a stale direct mapping\n",
++                 operation, gfn, lpn);
++    }
++    abort();
++}
+ 
+-        test_spte_modify();
++void femu_kvm_spte_batch_begin(void)
++{
++    if (spte_batch.active) {
++        spte_fail_closed("nested KVM SPTE batch", 0, 0, -EBUSY);
+     }
++    spte_batch.active = true;
++    spte_batch.pages = 0;
++    spte_batch.flushes = 0;
++}
+ 
+-	int idx = dualslot_get_leaf_spt_idx(lpn);
+-    int off = lpn - spt.spt_list[idx].offset*512;
+-    // if (idx > 0)
+-    //     printf("lpn:0x%llx, idx:%d, off:0x%x, npg_off:0x%x\n",lpn, idx, off, spt.spt_list[idx].offset);
++void femu_kvm_spte_batch_end(uint64_t *pages, uint64_t *flushes)
++{
++    if (!spte_batch.active) {
++        spte_fail_closed("KVM SPTE batch end without begin", 0, 0, -EINVAL);
++    }
++    /* Compatibility profile: each transition already flushed synchronously.
++     * This groups accounting only; it does NOT coalesce kernel shootdowns. */
++    spte_batch.active = false;
++    if (pages) {
++        *pages = spte_batch.pages;
++    }
++    if (flushes) {
++        *flushes = spte_batch.flushes;
++    }
++}
++
++static u64 *dualslot_get_sptep(u64 lpn)
++{
++    const u64 entries_per_page = (1ULL << PAGE_SHIFT) / sizeof(u64);
++    u64 chunk_base;
++    u64 chunk_entries;
++    u64 off;
++    size_t idx;
++    u64 *sptep;
++
++    if (!init || !femu || !femu->mbe) {
++        spte_fail_closed("SPTE lookup before initialization", 0, lpn, 0);
++    }
+ 
+-    return spt.spt_list[idx].spt + off;
++    if (lpn >= (femu->mbe->size >> PAGE_SHIFT)) {
++        spte_fail_closed("out-of-range SPTE lookup", 0, lpn, -ERANGE);
++    }
++
++    idx = dualslot_get_leaf_spt_idx(lpn);
++    if (spt.n <= 0 || idx >= (size_t)spt.n ||
++        idx >= ARRAY_SIZE(spt.spt_list) ||
++        !spt.spt_list[idx].spt || spt.spt_list[idx].npages <= 0) {
++        spte_fail_closed("invalid linear-SPT chunk", 0, lpn, -EINVAL);
++    }
++
++    chunk_base = (u64)spt.spt_list[idx].offset * entries_per_page;
++    chunk_entries = (u64)spt.spt_list[idx].npages * entries_per_page;
++    if (lpn < chunk_base || lpn - chunk_base >= chunk_entries) {
++        spte_fail_closed("linear-SPT offset mismatch", 0, lpn, -ERANGE);
++    }
++
++    off = lpn - chunk_base;
++    sptep = spt.spt_list[idx].spt + off;
++    if ((uintptr_t)sptep % sizeof(*sptep)) {
++        spte_fail_closed("unaligned SPTE", 0, lpn, -EFAULT);
++    }
++
++    return sptep;
++}
++
++static void validate_spte_gfn(uint64_t gfn, lpn_t lpn)
++{
++    uint64_t expected_gfn = (femu->mbe->base_gpa >> PAGE_SHIFT) + lpn;
++
++    if (gfn != expected_gfn) {
++        spte_fail_closed("GFN/LPN mismatch", gfn, lpn, -EINVAL);
++    }
+ }
+ 
+ static inline u64 make_mmio_spte(u64 gfn)
+@@ -161,32 +234,43 @@ static inline u64 make_direct_spte(u64 lpn)
+ int femu_kvm_spte_set_mmio_flag(uint64_t gfn, lpn_t lpn)
+ {
+     u64 *sptep = dualslot_get_sptep(lpn);
+-    u64 prev = *sptep;
+-    *sptep = make_mmio_spte(gfn);
+-    
+-    return 0;
+-    // /* Not reached */
+-    // return kvm_set_spte_flag(gfn, lpn, 0);
++    int ret;
++
++    validate_spte_gfn(gfn, lpn);
++
++    /*
++     * SPTEs are naturally aligned 64-bit words.  Publish the non-present
++     * MMIO SPTE atomically and with a full barrier before asking KVM to
++     * invalidate remote hardware TLBs.  The ioctl is synchronous: returning
++     * from this function is therefore the eviction visibility point.
++     */
++    qatomic_set_mb(sptep, make_mmio_spte(gfn));
++    ret = kvm_flush_spte_tlb(gfn, lpn);
++    if (ret) {
++        spte_fail_closed("KVM direct-to-MMIO TLB shootdown", gfn, lpn, ret);
++    }
++    if (spte_batch.active) {
++        spte_batch.pages++;
++        spte_batch.flushes++;
++    }
+ 
+-    kvm_set_spte_flag(gfn, lpn, 0x576);
+-    sptep = dualslot_get_sptep(lpn);
+-    printf("%s, [gfn:0x%lx, lpn:0x%lx] change from 0x%llx to 0x%llx\n", __func__, gfn, lpn, prev, *sptep);
+     return 0;
+ }
+ 
+ int femu_kvm_spte_clear_mmio_flag(uint64_t gfn, lpn_t lpn)
+ {
+     u64 *sptep = dualslot_get_sptep(lpn);
+-    u64 prev = *sptep;
+-    *sptep = make_direct_spte(lpn);
+-    // printf("%s, [gfn:0x%lx, lpn:0x%lx] change from 0x%llx to 0x%llx\n", __func__, gfn, lpn, prev, *sptep);
+-    return 0;
+-    /* Not reached */
+-    // return kvm_set_spte_flag(gfn, lpn, 0);
+-    
+-    kvm_set_spte_flag(gfn, lpn, 0x1);
+-    sptep = dualslot_get_sptep(lpn);
+-    printf("%s, [gfn:0x%lx, lpn:0x%lx] change from 0x%llx to 0x%llx\n", __func__, gfn, lpn, prev, *sptep);
++
++    validate_spte_gfn(gfn, lpn);
++
++    /*
++     * MMIO SPTEs are non-present, so the CPU cannot retain a successful
++     * MMIO->direct hardware translation.  An atomic, ordered store is enough
++     * for the next page walk.  Re-flushing here would add a global shootdown
++     * to every cache insertion/hit on the current host without strengthening
++     * the direct->MMIO eviction guarantee above.
++     */
++    qatomic_set_mb(sptep, make_direct_spte(lpn));
+     return 0;
+ }
+ 
+@@ -235,10 +319,22 @@ int femu_kvm_del_user_memory_region(FemuCtrl *n)
+     struct kvm_userspace_memory_region mem = femu_get_memory_region(n);
+     int ret;
+ 
++    if (spte_batch.active) {
++        spte_fail_closed("memslot removal with active SPTE batch", 0, 0,
++                         -EBUSY);
++    }
++
++    /* KVM removes an existing memslot only when memory_size is zero. */
++    mem.memory_size = 0;
++    mem.userspace_addr = 0;
++    mem.flags = 0;
+     ret = kvm_vm_ioctl(s, KVM_SET_USER_MEMORY_REGION, &mem);
+     if (ret < 0) {
+-        printf("FEMU kvm ioctl error\n");
++        femu_err("failed to remove Cylon KVM memslot: %d\n", ret);
++        abort();
+     }
++    init = false;
++    femu = NULL;
+     return ret;
+ }
+ 
+@@ -355,4 +451,4 @@ void print_spte(uint64_t gpa) {
+     u64 lpn = gpa - femu->base_gpa;
+     u64* sptep = dualslot_get_sptep(lpn);
+     printf("gpa:0x%lx, lpn:0x%llx, sptep:0x%llx\n", gpa, lpn, *sptep);
+-}
+\ No newline at end of file
++}
+diff --git a/CylonFEMU/hw/femu/kvm_ext.h b/CylonFEMU/hw/femu/kvm_ext.h
+index 88b0af1fb..31bf3f5cf 100644
+--- a/CylonFEMU/hw/femu/kvm_ext.h
++++ b/CylonFEMU/hw/femu/kvm_ext.h
+@@ -39,6 +39,8 @@ struct kvm_memslot_get_linear_spt {
+ 
+ int femu_kvm_spte_set_mmio_flag(uint64_t gfn, uint64_t uaddr);
+ int femu_kvm_spte_clear_mmio_flag(uint64_t gfn, uint64_t uaddr);
++void femu_kvm_spte_batch_begin(void);
++void femu_kvm_spte_batch_end(uint64_t *pages, uint64_t *flushes);
+ 
+ int femu_kvm_set_user_memory_region(FemuCtrl *n);
+ int femu_kvm_del_user_memory_region(FemuCtrl *n);
+@@ -54,4 +56,4 @@ void test_spte_modify(void);
+ void print_spte(uint64_t gpa);
+ 
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/CylonFEMU/hw/femu/meson.build b/CylonFEMU/hw/femu/meson.build
+index 6cde60f6b..2dbc00773 100644
+--- a/CylonFEMU/hw/femu/meson.build
++++ b/CylonFEMU/hw/femu/meson.build
+@@ -1 +1 @@
+-system_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('kvm_ext.c', 'dma.c', 'intr.c', 'nvme-util.c', 'nvme-admin.c', 'nvme-io.c', 'femu.c', 'nossd/nop.c', 'nand/nand.c', 'timing-model/timing.c', 'ocssd/oc12.c', 'ocssd/oc20.c', 'zns/zns.c', 'cxlssd/cxlssd.c', 'bbssd/bb.c', 'bbssd/ftl.c', 'bbssd/buffer.c', 'bbssd/fifo.c', 'bbssd/s3fifo.c', 'bbssd/lifo.c', 'bbssd/clock.c', 'lib/pqueue.c', 'lib/rte_ring.c', 'backend/dram.c'))
++system_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files('kvm_ext.c', 'dma.c', 'intr.c', 'nvme-util.c', 'nvme-admin.c', 'nvme-io.c', 'femu.c', 'nossd/nop.c', 'nand/nand.c', 'timing-model/timing.c', 'ocssd/oc12.c', 'ocssd/oc20.c', 'zns/zns.c', 'cxlssd/cxlssd.c', 'cxlssd/cxl-request-lifetime.c', 'cxlssd/cxl-pending-fill.c', 'bbssd/bb.c', 'bbssd/ftl.c', 'bbssd/ftl-map-digest.c', 'bbssd/buffer.c', 'bbssd/fifo.c', 'bbssd/s3fifo.c', 'bbssd/lifo.c', 'bbssd/clock.c', 'lib/pqueue.c', 'lib/rte_ring.c', 'backend/dram.c'))
+diff --git a/CylonFEMU/hw/femu/nvme-admin.c b/CylonFEMU/hw/femu/nvme-admin.c
+index 09f766bb7..4866bc785 100644
+--- a/CylonFEMU/hw/femu/nvme-admin.c
++++ b/CylonFEMU/hw/femu/nvme-admin.c
+@@ -275,6 +275,8 @@ static void nvme_init_poller(FemuCtrl *n)
+     n->poller = g_malloc0(sizeof(QemuThread) * (n->nr_pollers + 1));
+     NvmePollerThreadArgument *args = malloc(sizeof(NvmePollerThreadArgument) *
+                                             (n->nr_pollers + 1));
++    qatomic_set(&n->poller_on, true);
++    n->pollers_joined = false;
+     for (i = 1; i <= n->nr_pollers; i++) {
+         args[i].n = n;
+         args[i].index = i;
+@@ -333,10 +335,9 @@ static uint16_t nvme_set_db_memory(FemuCtrl *n, const NvmeCmd *cmd)
+     }
+ 
+     assert(n->dataplane_started == false);
+-    if (!n->poller_on) {
++    if (!qatomic_read(&n->poller_on)) {
+         /* Coperd: make sure this only runs once across all controller resets */
+         nvme_init_poller(n);
+-        n->poller_on = true;
+     }
+     n->dataplane_started = true;
+     femu_debug("nvme_set_db_memory returns SUCCESS!\n");
+diff --git a/CylonFEMU/hw/femu/nvme-io.c b/CylonFEMU/hw/femu/nvme-io.c
+index 696929fdb..baf1c16a1 100644
+--- a/CylonFEMU/hw/femu/nvme-io.c
++++ b/CylonFEMU/hw/femu/nvme-io.c
+@@ -225,7 +225,7 @@ void *nvme_poller(void *arg)
+ 
+     switch (n->multipoller_enabled) {
+     case 1:
+-        while (1) {
++        while (qatomic_read(&n->poller_on)) {
+             if ((!n->dataplane_started)) {
+                 usleep(1000);
+                 continue;
+@@ -240,7 +240,7 @@ void *nvme_poller(void *arg)
+         }
+         break;
+     default:
+-        while (1) {
++        while (qatomic_read(&n->poller_on)) {
+             if ((!n->dataplane_started)) {
+                 usleep(1000);
+                 continue;
+diff --git a/CylonFEMU/include/hw/femu/femu.h b/CylonFEMU/include/hw/femu/femu.h
+index 4b8fa293a..e7ed9698f 100644
+--- a/CylonFEMU/include/hw/femu/femu.h
++++ b/CylonFEMU/include/hw/femu/femu.h
+@@ -1240,6 +1240,8 @@ typedef struct FemuCtrl {
+     */
+     uint8_t         buffer_way; 
+     uint8_t         cxl_skip_ftl;
++    uint32_t        cxl_nextn_max_inflight;
++    bool            cxl_stats_map_digest;
+     uint64_t        base_gpa;
+     
+     MemoryRegion    iomem;
+@@ -1401,11 +1403,13 @@ typedef struct FemuCtrl {
+     pqueue_t        **pq;
+     
+     struct rte_ring *cxl_req;
+-    struct rte_ring *cxl_resp;
+-    pqueue_t        *cxl_pq;
++    QemuMutex       cxl_req_gate;
++    bool            cxl_accept_requests;
++    bool            cxlssd_initialized;
+ 
+     bool            *should_isr;
+     bool            poller_on;
++    bool            pollers_joined;
+ 
+     int64_t         nr_tt_ios;
+     int64_t         nr_tt_late_ios;
+@@ -1527,6 +1531,7 @@ uint16_t femu_nvme_rw_check_req(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+ void nvme_process_sq_admin(void *opaque);
+ void nvme_post_cqes_io(void *opaque);
+ void *nvme_poller(void *arg);
++void nvme_quiesce_pollers(FemuCtrl *n);
+ 
+ /* NVMe I/O */
+ uint16_t nvme_rw(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req);
+diff --git a/CylonFEMU/tests/unit/meson.build b/CylonFEMU/tests/unit/meson.build
+index 93977cc32..20a8a4ea9 100644
+--- a/CylonFEMU/tests/unit/meson.build
++++ b/CylonFEMU/tests/unit/meson.build
+@@ -40,6 +40,15 @@ tests = {
+   'test-bitops': [],
+   'test-bitcnt': [],
+   'test-qgraph': ['../qtest/libqos/qgraph.c'],
++  'test-femu-ftl-map-digest': [meson.project_source_root() / 'hw/femu/bbssd/ftl-map-digest.c'],
++  'test-femu-cxl-request-lifetime': [
++    meson.project_source_root() / 'hw/femu/cxlssd/cxl-request-lifetime.c',
++    meson.project_source_root() / 'hw/femu/lib/rte_ring.c',
++  ],
++  'test-femu-cxl-pending-fill': [
++    meson.project_source_root() / 'hw/femu/cxlssd/cxl-pending-fill.c',
++    meson.project_source_root() / 'hw/femu/cxlssd/cxl-request-lifetime.c',
++  ],
+   'check-qom-interface': [qom],
+   'check-qom-proplist': [qom],
+   'test-qemu-opts': [],
+@@ -171,7 +180,8 @@ test_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
+ 
+ slow_tests = {
+   'test-crypto-tlscredsx509': 45,
+-  'test-crypto-tlssession': 45
++  'test-crypto-tlssession': 45,
++  'test-femu-cxl-request-lifetime': 600
+ }
+ 
+ foreach test_name, extra: tests
+@@ -195,3 +205,7 @@ foreach test_name, extra: tests
+        priority: slow_tests.get(test_name, 30),
+        suite: ['unit'])
+ endforeach
++
++test('test-femu-spte-coherence', python,
++     args: files('test-femu-spte-coherence.py'),
++     suite: ['unit', 'femu'])
+diff --git a/CylonFEMU/tests/unit/test-femu-cxl-pending-fill.c b/CylonFEMU/tests/unit/test-femu-cxl-pending-fill.c
+new file mode 100644
+index 000000000..b380cb782
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-cxl-pending-fill.c
+@@ -0,0 +1,209 @@
++#include "qemu/osdep.h"
++
++#include "hw/femu/cxlssd/cxl-pending-fill.h"
++#include "hw/femu/cxlssd/cxl-request-lifetime.h"
++
++static void test_duplicate_and_waiter_fifo(void)
++{
++    CylonCxlPendingTracker tracker;
++    CylonCxlPendingFill *fill;
++    CylonCxlPendingFill *duplicate;
++    bool created;
++    int waiter_a;
++    int waiter_b;
++
++    cylon_cxl_pending_tracker_init(&tracker);
++    fill = cylon_cxl_pending_get_or_create(&tracker, 42, 1000, false,
++                                            &created);
++    g_assert_true(created);
++    g_assert_nonnull(fill);
++    g_assert_cmpuint(tracker.count, ==, 1);
++    g_assert_cmpuint(tracker.peak, ==, 1);
++
++    duplicate = cylon_cxl_pending_get_or_create(&tracker, 42, 2000, true,
++                                                &created);
++    g_assert_false(created);
++    g_assert_true(duplicate == fill);
++    g_assert_cmpuint(duplicate->ready_time_ns, ==, 1000);
++    g_assert_cmpuint(tracker.count, ==, 1);
++
++    cylon_cxl_pending_add_waiter(fill, &waiter_a);
++    cylon_cxl_pending_add_waiter(fill, &waiter_b);
++    g_assert_true(cylon_cxl_pending_pop_waiter(fill) == &waiter_a);
++    g_assert_true(cylon_cxl_pending_pop_waiter(fill) == &waiter_b);
++    g_assert_null(cylon_cxl_pending_pop_waiter(fill));
++
++    g_assert_null(cylon_cxl_pending_pop_ready(&tracker, 999));
++    g_assert_true(cylon_cxl_pending_lookup(&tracker, 42) == fill);
++    g_assert_true(cylon_cxl_pending_pop_ready(&tracker, 1000) == fill);
++    g_assert_null(cylon_cxl_pending_lookup(&tracker, 42));
++    g_assert_cmpuint(tracker.count, ==, 0);
++
++    cylon_cxl_pending_fill_free(fill);
++    cylon_cxl_pending_tracker_destroy(&tracker);
++}
++
++static void test_completion_order_and_peak(void)
++{
++    CylonCxlPendingTracker tracker;
++    CylonCxlPendingFill *fill;
++    bool created;
++
++    cylon_cxl_pending_tracker_init(&tracker);
++    cylon_cxl_pending_get_or_create(&tracker, 30, 300, false, &created);
++    g_assert_true(created);
++    cylon_cxl_pending_get_or_create(&tracker, 20, 100, true, &created);
++    g_assert_true(created);
++    cylon_cxl_pending_get_or_create(&tracker, 10, 200, true, &created);
++    g_assert_true(created);
++    cylon_cxl_pending_get_or_create(&tracker, 5, 200, false, &created);
++    g_assert_true(created);
++    g_assert_cmpuint(tracker.peak, ==, 4);
++    g_assert_cmpuint(tracker.prefetch_count, ==, 2);
++    g_assert_cmpuint(cylon_cxl_pending_reset_peak(&tracker), ==, 4);
++    g_assert_cmpuint(tracker.peak, ==, tracker.count);
++
++    fill = cylon_cxl_pending_pop_ready(&tracker, 100);
++    g_assert_cmpuint(fill->lpn, ==, 20);
++    g_assert_true(fill->prefetch_origin);
++    cylon_cxl_pending_fill_free(fill);
++    g_assert_cmpuint(tracker.prefetch_count, ==, 1);
++    fill = cylon_cxl_pending_pop_ready(&tracker, 200);
++    g_assert_cmpuint(fill->lpn, ==, 5);
++    cylon_cxl_pending_fill_free(fill);
++    fill = cylon_cxl_pending_pop_ready(&tracker, 200);
++    g_assert_cmpuint(fill->lpn, ==, 10);
++    cylon_cxl_pending_fill_free(fill);
++    g_assert_null(cylon_cxl_pending_pop_ready(&tracker, 299));
++    fill = cylon_cxl_pending_pop_next(&tracker);
++    g_assert_cmpuint(fill->lpn, ==, 30);
++    cylon_cxl_pending_fill_free(fill);
++
++    g_assert_cmpuint(tracker.count, ==, 0);
++    g_assert_cmpuint(cylon_cxl_pending_reset_peak(&tracker), ==, 4);
++    g_assert_cmpuint(tracker.peak, ==, 0);
++    cylon_cxl_pending_tracker_destroy(&tracker);
++}
++
++typedef struct ExpectedFill {
++    uint64_t lpn;
++    uint64_t ready_time_ns;
++} ExpectedFill;
++
++static int expected_fill_compare(const void *left, const void *right)
++{
++    const ExpectedFill *a = left;
++    const ExpectedFill *b = right;
++
++    if (a->ready_time_ns != b->ready_time_ns) {
++        return a->ready_time_ns < b->ready_time_ns ? -1 : 1;
++    }
++    return a->lpn < b->lpn ? -1 : a->lpn > b->lpn;
++}
++
++static void test_randomized_heap_order(void)
++{
++    enum { FILL_COUNT = 4096 };
++    CylonCxlPendingTracker tracker;
++    ExpectedFill *expected = g_new(ExpectedFill, FILL_COUNT);
++    GRand *random = g_rand_new_with_seed(0xc7102026U);
++    bool created;
++
++    cylon_cxl_pending_tracker_init(&tracker);
++    for (uint64_t lpn = 0; lpn < FILL_COUNT; ++lpn) {
++        uint64_t ready_time_ns = g_rand_int_range(random, 0, 10000);
++
++        expected[lpn] = (ExpectedFill) {
++            .lpn = lpn,
++            .ready_time_ns = ready_time_ns,
++        };
++        cylon_cxl_pending_get_or_create(&tracker, lpn, ready_time_ns,
++                                        (lpn & 1) != 0, &created);
++        g_assert_true(created);
++    }
++    g_assert_cmpuint(tracker.count, ==, FILL_COUNT);
++    g_assert_cmpuint(tracker.peak, ==, FILL_COUNT);
++
++    qsort(expected, FILL_COUNT, sizeof(*expected), expected_fill_compare);
++    for (size_t index = 0; index < FILL_COUNT; ++index) {
++        CylonCxlPendingFill *fill =
++            cylon_cxl_pending_pop_next(&tracker);
++
++        g_assert_nonnull(fill);
++        g_assert_cmpuint(fill->ready_time_ns, ==,
++                         expected[index].ready_time_ns);
++        g_assert_cmpuint(fill->lpn, ==, expected[index].lpn);
++        cylon_cxl_pending_fill_free(fill);
++    }
++    g_assert_cmpuint(tracker.count, ==, 0);
++    cylon_cxl_pending_tracker_destroy(&tracker);
++    g_rand_free(random);
++    g_free(expected);
++}
++
++static void test_joined_request_lifetimes_retire_once_at_ready(void)
++{
++    CylonCxlPendingTracker tracker;
++    CylonCxlPendingFill *fill;
++    CylonCxlPendingFill *ready;
++    CylonCxlRequestLifetime first;
++    CylonCxlRequestLifetime second;
++    CylonCxlRequestLifetime *waiter;
++    bool created;
++    unsigned int completed = 0;
++
++    cylon_cxl_pending_tracker_init(&tracker);
++    cylon_cxl_request_lifetime_init(&first, 1);
++    cylon_cxl_request_lifetime_init(&second, 2);
++    g_assert_true(cylon_cxl_request_mark_enqueued(&first));
++    g_assert_true(cylon_cxl_request_mark_dequeued(&first));
++    g_assert_true(cylon_cxl_request_mark_enqueued(&second));
++    g_assert_true(cylon_cxl_request_mark_dequeued(&second));
++
++    fill = cylon_cxl_pending_get_or_create(&tracker, 77, 10000, true,
++                                            &created);
++    g_assert_true(created);
++    cylon_cxl_pending_add_waiter(fill, &first);
++    g_assert_true(cylon_cxl_pending_get_or_create(&tracker, 77, 20000,
++                                                   false, &created) == fill);
++    g_assert_false(created);
++    cylon_cxl_pending_add_waiter(fill, &second);
++
++    g_assert_null(cylon_cxl_pending_pop_ready(&tracker, 9999));
++    g_assert_cmpuint(cylon_cxl_request_state(&first), ==,
++                     CYLON_CXL_REQ_DEQUEUED);
++    g_assert_cmpuint(cylon_cxl_request_state(&second), ==,
++                     CYLON_CXL_REQ_DEQUEUED);
++
++    ready = cylon_cxl_pending_pop_ready(&tracker, 10000);
++    g_assert_true(ready == fill);
++    while ((waiter = cylon_cxl_pending_pop_waiter(ready))) {
++        g_assert_true(cylon_cxl_request_complete(waiter, NULL, NULL));
++        g_assert_false(cylon_cxl_request_complete(waiter, NULL, NULL));
++        g_assert_false(cylon_cxl_request_put(waiter));
++        completed++;
++    }
++    g_assert_cmpuint(completed, ==, 2);
++    cylon_cxl_pending_fill_free(ready);
++
++    g_assert_true(cylon_cxl_request_wait(&first));
++    g_assert_true(cylon_cxl_request_wait(&second));
++    g_assert_true(cylon_cxl_request_put(&first));
++    g_assert_true(cylon_cxl_request_put(&second));
++    cylon_cxl_pending_tracker_destroy(&tracker);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/femu/cxl-pending-fill/duplicate-and-waiter-fifo",
++                    test_duplicate_and_waiter_fifo);
++    g_test_add_func("/femu/cxl-pending-fill/completion-order-and-peak",
++                    test_completion_order_and_peak);
++    g_test_add_func("/femu/cxl-pending-fill/randomized-heap-order",
++                    test_randomized_heap_order);
++    g_test_add_func(
++        "/femu/cxl-pending-fill/joined-request-lifetimes-retire-on-ready",
++        test_joined_request_lifetimes_retire_once_at_ready);
++    return g_test_run();
++}
+diff --git a/CylonFEMU/tests/unit/test-femu-cxl-request-lifetime.c b/CylonFEMU/tests/unit/test-femu-cxl-request-lifetime.c
+new file mode 100644
+index 000000000..6e60111b2
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-cxl-request-lifetime.c
+@@ -0,0 +1,357 @@
++#include "qemu/osdep.h"
++
++#include "hw/femu/cxlssd/cxl-request-lifetime.h"
++#include "hw/femu/inc/rte_ring.h"
++#include "qemu/atomic.h"
++#include "qemu/thread.h"
++
++#define STRESS_PRODUCERS 8
++#define STRESS_RING_SIZE 16
++#define DEFAULT_REQUESTS_PER_PRODUCER 1500000
++#define DEFAULT_STRESS_SEEDS 1
++#define MAX_REQUESTS_PER_PRODUCER 5000000
++#define MAX_STRESS_SEEDS 16
++
++typedef struct TestRequest {
++    CylonCxlRequestLifetime lifetime;
++    uint64_t reply;
++} TestRequest;
++
++typedef struct StressContext {
++    struct rte_ring *ring;
++    uint64_t requests_per_producer;
++    uint32_t seed;
++    uint64_t consumed;
++    uint64_t destroyed_by_producer;
++    uint64_t destroyed_by_consumer;
++} StressContext;
++
++typedef struct ProducerContext {
++    StressContext *stress;
++    unsigned producer;
++} ProducerContext;
++
++typedef struct ProducerFirstContext {
++    TestRequest *request;
++    QemuSemaphore producer_put;
++    bool consumer_last;
++} ProducerFirstContext;
++
++static uint64_t request_sequence(unsigned producer, uint32_t seed,
++                                 uint64_t iteration)
++{
++    return ((uint64_t)(producer + 1) << 56) |
++           ((uint64_t)(seed + 1) << 48) |
++           (iteration + 1);
++}
++
++static uint64_t env_u64(const char *name, uint64_t default_value,
++                        uint64_t maximum)
++{
++    const char *text = g_getenv(name);
++    char *end = NULL;
++    uint64_t value;
++
++    if (!text || !*text) {
++        return default_value;
++    }
++    value = g_ascii_strtoull(text, &end, 10);
++    g_assert(end && *end == '\0');
++    g_assert(value > 0 && value <= maximum);
++    return value;
++}
++
++static void free_on_last(TestRequest *request, uint64_t *counter)
++{
++    if (cylon_cxl_request_put(&request->lifetime)) {
++        qatomic_inc(counter);
++        g_free(request);
++    }
++}
++
++static void *stress_producer(void *opaque)
++{
++    ProducerContext *producer = opaque;
++    StressContext *stress = producer->stress;
++
++    for (uint64_t iteration = 0;
++         iteration < stress->requests_per_producer; iteration++) {
++        uint64_t sequence = request_sequence(producer->producer,
++                                             stress->seed, iteration);
++        TestRequest *request = g_new0(TestRequest, 1);
++        void *entry = request;
++
++        cylon_cxl_request_lifetime_init(&request->lifetime, sequence);
++        g_assert(cylon_cxl_request_mark_enqueued(&request->lifetime));
++        g_assert_cmpuint(femu_ring_enqueue(stress->ring, &entry, 1), ==, 1);
++        g_assert(cylon_cxl_request_wait(&request->lifetime));
++        g_assert_cmpuint(request->reply, ==,
++                         sequence ^ UINT64_C(0xd1b54a32d192ed03));
++        free_on_last(request, &stress->destroyed_by_producer);
++    }
++    return NULL;
++}
++
++static void *stress_consumer(void *opaque)
++{
++    StressContext *stress = opaque;
++    uint64_t expected[STRESS_PRODUCERS] = { 0 };
++    const uint64_t total = stress->requests_per_producer * STRESS_PRODUCERS;
++
++    while (qatomic_read(&stress->consumed) < total) {
++        TestRequest *request = NULL;
++        unsigned producer;
++        uint32_t seed;
++        uint64_t iteration;
++
++        if (femu_ring_dequeue(stress->ring, (void **)&request, 1) != 1) {
++            _mm_pause();
++            continue;
++        }
++        g_assert(request != NULL);
++        g_assert(cylon_cxl_request_mark_dequeued(&request->lifetime));
++
++        producer = (request->lifetime.sequence >> 56) - 1;
++        seed = ((request->lifetime.sequence >> 48) & 0xff) - 1;
++        iteration = (request->lifetime.sequence &
++                     UINT64_C(0x0000ffffffffffff)) - 1;
++        g_assert_cmpuint(producer, <, STRESS_PRODUCERS);
++        g_assert_cmpuint(seed, ==, stress->seed);
++        g_assert_cmpuint(iteration, ==, expected[producer]);
++        expected[producer]++;
++
++        request->reply = request->lifetime.sequence ^
++                         UINT64_C(0xd1b54a32d192ed03);
++        g_assert(cylon_cxl_request_complete(&request->lifetime, NULL, NULL));
++        qatomic_inc(&stress->consumed);
++        free_on_last(request, &stress->destroyed_by_consumer);
++    }
++
++    for (unsigned producer = 0; producer < STRESS_PRODUCERS; producer++) {
++        g_assert_cmpuint(expected[producer], ==,
++                         stress->requests_per_producer);
++    }
++    return NULL;
++}
++
++static void run_stress_seed(uint64_t requests_per_producer, uint32_t seed)
++{
++    StressContext stress = {
++        .ring = femu_ring_create(FEMU_RING_TYPE_MP_SC, STRESS_RING_SIZE),
++        .requests_per_producer = requests_per_producer,
++        .seed = seed,
++    };
++    ProducerContext producers[STRESS_PRODUCERS];
++    QemuThread producer_threads[STRESS_PRODUCERS];
++    QemuThread consumer_thread;
++    const uint64_t total = requests_per_producer * STRESS_PRODUCERS;
++
++    g_assert(stress.ring != NULL);
++    qemu_thread_create(&consumer_thread, "cxl-life-consumer",
++                       stress_consumer, &stress, QEMU_THREAD_JOINABLE);
++    for (unsigned producer = 0; producer < STRESS_PRODUCERS; producer++) {
++        producers[producer].stress = &stress;
++        producers[producer].producer = producer;
++        qemu_thread_create(&producer_threads[producer], "cxl-life-producer",
++                           stress_producer, &producers[producer],
++                           QEMU_THREAD_JOINABLE);
++    }
++    for (unsigned producer = 0; producer < STRESS_PRODUCERS; producer++) {
++        qemu_thread_join(&producer_threads[producer]);
++    }
++    qemu_thread_join(&consumer_thread);
++
++    g_assert_cmpuint(qatomic_read(&stress.consumed), ==, total);
++    g_assert_cmpuint(qatomic_read(&stress.destroyed_by_producer) +
++                     qatomic_read(&stress.destroyed_by_consumer), ==, total);
++    g_assert_cmpuint(femu_ring_count(stress.ring), ==, 0);
++    femu_ring_free(stress.ring);
++}
++
++static void test_mp_sc_stress(void)
++{
++    uint64_t requests = env_u64("CYLON_CXL_STRESS_REQUESTS",
++                                DEFAULT_REQUESTS_PER_PRODUCER,
++                                MAX_REQUESTS_PER_PRODUCER);
++    uint32_t seeds = env_u64("CYLON_CXL_STRESS_SEEDS",
++                             DEFAULT_STRESS_SEEDS, MAX_STRESS_SEEDS);
++
++    for (uint32_t seed = 0; seed < seeds; seed++) {
++        run_stress_seed(requests, seed);
++    }
++}
++
++static void producer_first_hook(void *opaque)
++{
++    ProducerFirstContext *context = opaque;
++
++    qemu_sem_wait(&context->producer_put);
++}
++
++static void *producer_first_consumer(void *opaque)
++{
++    ProducerFirstContext *context = opaque;
++
++    g_assert(cylon_cxl_request_complete(&context->request->lifetime,
++                                        producer_first_hook, context));
++    context->consumer_last =
++        cylon_cxl_request_put(&context->request->lifetime);
++    return NULL;
++}
++
++static void test_producer_put_before_ftl_retire(void)
++{
++    ProducerFirstContext context = {
++        .request = g_new0(TestRequest, 1),
++    };
++    QemuThread consumer;
++
++    qemu_sem_init(&context.producer_put, 0);
++    cylon_cxl_request_lifetime_init(&context.request->lifetime, 1);
++    g_assert(cylon_cxl_request_mark_enqueued(&context.request->lifetime));
++    g_assert(cylon_cxl_request_mark_dequeued(&context.request->lifetime));
++    qemu_thread_create(&consumer, "cxl-life-producer-first",
++                       producer_first_consumer, &context,
++                       QEMU_THREAD_JOINABLE);
++
++    g_assert(cylon_cxl_request_wait(&context.request->lifetime));
++    g_assert_cmpuint(cylon_cxl_request_state(&context.request->lifetime), ==,
++                     CYLON_CXL_REQ_COMPLETING);
++    g_assert(!cylon_cxl_request_put(&context.request->lifetime));
++    g_assert_cmpuint(cylon_cxl_request_refs(&context.request->lifetime), ==, 1);
++    qemu_sem_post(&context.producer_put);
++    qemu_thread_join(&consumer);
++
++    g_assert(context.consumer_last);
++    g_assert_cmpuint(cylon_cxl_request_state(&context.request->lifetime), ==,
++                     CYLON_CXL_REQ_RETIRED);
++    qemu_sem_destroy(&context.producer_put);
++    g_free(context.request);
++}
++
++static void test_ftl_put_before_producer_wait(void)
++{
++    TestRequest *request = g_new0(TestRequest, 1);
++
++    cylon_cxl_request_lifetime_init(&request->lifetime, 2);
++    g_assert(cylon_cxl_request_mark_enqueued(&request->lifetime));
++    g_assert(cylon_cxl_request_mark_dequeued(&request->lifetime));
++    request->reply = 99;
++    g_assert(cylon_cxl_request_complete(&request->lifetime, NULL, NULL));
++    g_assert(!cylon_cxl_request_put(&request->lifetime));
++    g_assert(cylon_cxl_request_wait(&request->lifetime));
++    g_assert_cmpuint(request->reply, ==, 99);
++    g_assert(cylon_cxl_request_put(&request->lifetime));
++    g_free(request);
++}
++
++static void test_cancel_and_duplicate_dequeue(void)
++{
++    TestRequest *cancelled = g_new0(TestRequest, 1);
++    TestRequest *duplicate = g_new0(TestRequest, 1);
++
++    cylon_cxl_request_lifetime_init(&cancelled->lifetime, 3);
++    g_assert(cylon_cxl_request_mark_enqueued(&cancelled->lifetime));
++    g_assert(cylon_cxl_request_cancel_unpublished(&cancelled->lifetime));
++    g_assert_cmpuint(cylon_cxl_request_state(&cancelled->lifetime), ==,
++                     CYLON_CXL_REQ_CANCELLED);
++    g_assert_cmpuint(cylon_cxl_request_refs(&cancelled->lifetime), ==, 0);
++    g_free(cancelled);
++
++    cylon_cxl_request_lifetime_init(&duplicate->lifetime, 4);
++    g_assert(cylon_cxl_request_mark_enqueued(&duplicate->lifetime));
++    g_assert(cylon_cxl_request_mark_dequeued(&duplicate->lifetime));
++    g_assert(!cylon_cxl_request_mark_dequeued(&duplicate->lifetime));
++    g_assert(cylon_cxl_request_complete(&duplicate->lifetime, NULL, NULL));
++    g_assert(!cylon_cxl_request_put(&duplicate->lifetime));
++    g_assert(cylon_cxl_request_put(&duplicate->lifetime));
++    g_free(duplicate);
++}
++
++static void test_actual_ring_full_cancel(void)
++{
++    struct rte_ring *ring = femu_ring_create(FEMU_RING_TYPE_MP_SC, 2);
++    TestRequest *candidate = g_new0(TestRequest, 1);
++    int sentinel;
++    void *entry = &sentinel;
++    void *dequeued = NULL;
++
++    g_assert(ring != NULL);
++    /* A size-two non-exact ring has one usable slot. */
++    g_assert_cmpuint(femu_ring_enqueue(ring, &entry, 1), ==, 1);
++
++    cylon_cxl_request_lifetime_init(&candidate->lifetime, 5);
++    g_assert(cylon_cxl_request_mark_enqueued(&candidate->lifetime));
++    entry = candidate;
++    g_assert_cmpuint(femu_ring_enqueue(ring, &entry, 1), ==, 0);
++    g_assert(cylon_cxl_request_cancel_unpublished(&candidate->lifetime));
++    g_assert_cmpuint(cylon_cxl_request_state(&candidate->lifetime), ==,
++                     CYLON_CXL_REQ_CANCELLED);
++    g_assert_cmpuint(cylon_cxl_request_refs(&candidate->lifetime), ==, 0);
++    g_free(candidate);
++
++    g_assert_cmpuint(femu_ring_dequeue(ring, &dequeued, 1), ==, 1);
++    g_assert(dequeued == &sentinel);
++    g_assert_cmpuint(femu_ring_count(ring), ==, 0);
++    femu_ring_free(ring);
++}
++
++static void test_actual_duplicate_ring_entry_rejected(void)
++{
++    struct rte_ring *ring = femu_ring_create(FEMU_RING_TYPE_MP_SC, 4);
++    TestRequest *request = g_new0(TestRequest, 1);
++    TestRequest *dequeued = NULL;
++    void *entries[2];
++    unsigned payload_accesses = 0;
++
++    g_assert(ring != NULL);
++    cylon_cxl_request_lifetime_init(&request->lifetime, 6);
++    g_assert(cylon_cxl_request_mark_enqueued(&request->lifetime));
++
++    /* Deliberately simulate a corrupted queue containing one pointer twice. */
++    entries[0] = request;
++    entries[1] = request;
++    g_assert_cmpuint(femu_ring_enqueue(ring, entries, 2), ==, 2);
++
++    g_assert_cmpuint(femu_ring_dequeue(ring, (void **)&dequeued, 1), ==, 1);
++    g_assert(dequeued == request);
++    g_assert(cylon_cxl_request_mark_dequeued(&dequeued->lifetime));
++    payload_accesses++;
++    dequeued->reply = 123;
++    g_assert(cylon_cxl_request_complete(&dequeued->lifetime, NULL, NULL));
++    g_assert(!cylon_cxl_request_put(&dequeued->lifetime));
++
++    /* Keep the producer reference alive so this corruption check is not UAF. */
++    dequeued = NULL;
++    g_assert_cmpuint(femu_ring_dequeue(ring, (void **)&dequeued, 1), ==, 1);
++    g_assert(dequeued == request);
++    g_assert(!cylon_cxl_request_mark_dequeued(&dequeued->lifetime));
++    g_assert_cmpuint(payload_accesses, ==, 1);
++    g_assert_cmpuint(cylon_cxl_request_state(&dequeued->lifetime), ==,
++                     CYLON_CXL_REQ_RETIRED);
++
++    g_assert(cylon_cxl_request_wait(&request->lifetime));
++    g_assert_cmpuint(request->reply, ==, 123);
++    g_assert(cylon_cxl_request_put(&request->lifetime));
++    g_free(request);
++    g_assert_cmpuint(femu_ring_count(ring), ==, 0);
++    femu_ring_free(ring);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/femu/cxl-request-lifetime/producer-first",
++                    test_producer_put_before_ftl_retire);
++    g_test_add_func("/femu/cxl-request-lifetime/ftl-first",
++                    test_ftl_put_before_producer_wait);
++    g_test_add_func("/femu/cxl-request-lifetime/cancel-and-duplicate",
++                    test_cancel_and_duplicate_dequeue);
++    g_test_add_func("/femu/cxl-request-lifetime/actual-ring-full-cancel",
++                    test_actual_ring_full_cancel);
++    g_test_add_func("/femu/cxl-request-lifetime/actual-duplicate-ring-entry",
++                    test_actual_duplicate_ring_entry_rejected);
++    g_test_add_func("/femu/cxl-request-lifetime/mp-sc-stress",
++                    test_mp_sc_stress);
++    return g_test_run();
++}
+diff --git a/CylonFEMU/tests/unit/test-femu-ftl-map-digest.c b/CylonFEMU/tests/unit/test-femu-ftl-map-digest.c
+new file mode 100644
+index 000000000..3276670bd
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-ftl-map-digest.c
+@@ -0,0 +1,130 @@
++#include "qemu/osdep.h"
++
++#include "hw/femu/bbssd/ftl-map-digest.h"
++
++typedef struct TestMapEntry {
++    uint32_t unrelated_prefix;
++    uint64_t raw_ppa;
++    uint8_t unrelated_suffix;
++} TestMapEntry;
++
++static const CylonFtlMapGeometry test_geometry = {
++    .blk_bits = 16,
++    .pg_bits = 16,
++    .sec_bits = 8,
++    .pl_bits = 8,
++    .lun_bits = 8,
++    .ch_bits = 7,
++    .rsv_bits = 1,
++    .sector_bytes = 512,
++    .sectors_per_page = 8,
++    .pages_per_block = 256,
++    .blocks_per_plane = 128,
++    .planes_per_lun = 1,
++    .luns_per_channel = 4,
++    .channels = 8,
++    .lpn_count = 4,
++};
++
++static void compute(const CylonFtlMapGeometry *geometry,
++                    const TestMapEntry *entries, CylonFtlMapDigest *result)
++{
++    g_assert(cylon_ftl_map_digest_compute(
++        geometry, entries, sizeof(entries[0]),
++        offsetof(TestMapEntry, raw_ppa), result));
++}
++
++static void test_known_vector_and_counts(void)
++{
++    const TestMapEntry entries[] = {
++        { 0xaabbccdd, UINT64_MAX, 0x11 },
++        { 0x12345678, UINT64_C(0), 0x22 },
++        { 0xabcdef01, UINT64_C(0x0102030405060708), 0x33 },
++        { 0x87654321, UINT64_MAX, 0x44 },
++    };
++    CylonFtlMapDigest result;
++
++    compute(&test_geometry, entries, &result);
++
++    /* Independently generated from the documented canonical byte stream. */
++    g_assert(strcmp(result.sha256,
++                    "b9fdc63ae571d652a613892e5610f02b"
++                    "d6ce7cdb44090e413868eb86a197877e") == 0);
++    g_assert(result.lpn_count == 4);
++    g_assert(result.mapped_count == 2);
++    g_assert(result.unmapped_count == 2);
++}
++
++static void test_ignores_non_mapping_bytes(void)
++{
++    TestMapEntry first[] = {
++        { 1, UINT64_MAX, 2 },
++        { 3, 0, 4 },
++        { 5, UINT64_C(0x0102030405060708), 6 },
++        { 7, UINT64_MAX, 8 },
++    };
++    TestMapEntry second[G_N_ELEMENTS(first)];
++    CylonFtlMapDigest first_result;
++    CylonFtlMapDigest second_result;
++
++    memcpy(second, first, sizeof(first));
++    for (size_t i = 0; i < G_N_ELEMENTS(second); i++) {
++        second[i].unrelated_prefix ^= UINT32_MAX;
++        second[i].unrelated_suffix ^= UINT8_MAX;
++    }
++
++    compute(&test_geometry, first, &first_result);
++    compute(&test_geometry, second, &second_result);
++    g_assert(strcmp(first_result.sha256, second_result.sha256) == 0);
++}
++
++static void test_mapping_and_geometry_are_committed(void)
++{
++    TestMapEntry entries[] = {
++        { 0, UINT64_MAX, 0 },
++        { 0, 0, 0 },
++        { 0, UINT64_C(0x0102030405060708), 0 },
++        { 0, UINT64_MAX, 0 },
++    };
++    CylonFtlMapGeometry changed_geometry = test_geometry;
++    CylonFtlMapDigest baseline;
++    CylonFtlMapDigest changed_map;
++    CylonFtlMapDigest changed_geo;
++
++    compute(&test_geometry, entries, &baseline);
++    entries[2].raw_ppa++;
++    compute(&test_geometry, entries, &changed_map);
++    g_assert(strcmp(baseline.sha256, changed_map.sha256) != 0);
++
++    entries[2].raw_ppa--;
++    changed_geometry.channels++;
++    compute(&changed_geometry, entries, &changed_geo);
++    g_assert(strcmp(baseline.sha256, changed_geo.sha256) != 0);
++}
++
++static void test_rejects_invalid_layout(void)
++{
++    const uint64_t entries[] = { UINT64_MAX, 0, 1, UINT64_MAX };
++    CylonFtlMapDigest result;
++
++    g_assert(!cylon_ftl_map_digest_compute(
++        &test_geometry, entries, sizeof(uint32_t), 0, &result));
++    g_assert(!cylon_ftl_map_digest_compute(
++        &test_geometry, entries, sizeof(uint64_t), 1, &result));
++    g_assert(!cylon_ftl_map_digest_compute(
++        NULL, entries, sizeof(uint64_t), 0, &result));
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/femu/ftl-map-digest/known-vector",
++                    test_known_vector_and_counts);
++    g_test_add_func("/femu/ftl-map-digest/non-mapping-bytes",
++                    test_ignores_non_mapping_bytes);
++    g_test_add_func("/femu/ftl-map-digest/commits-map-and-geometry",
++                    test_mapping_and_geometry_are_committed);
++    g_test_add_func("/femu/ftl-map-digest/rejects-invalid-layout",
++                    test_rejects_invalid_layout);
++    return g_test_run();
++}
+diff --git a/CylonFEMU/tests/unit/test-femu-spte-coherence.py b/CylonFEMU/tests/unit/test-femu-spte-coherence.py
+new file mode 100644
+index 000000000..76ac00e5c
+--- /dev/null
++++ b/CylonFEMU/tests/unit/test-femu-spte-coherence.py
+@@ -0,0 +1,264 @@
++#!/usr/bin/env python3
++"""Static contract tests for FEMU's userspace-managed CXL SPTE transitions."""
++
++from __future__ import annotations
++
++import re
++import unittest
++from pathlib import Path
++
++
++ROOT = Path(__file__).resolve().parents[2]
++KVM_EXT = (ROOT / "hw/femu/kvm_ext.c").read_text(encoding="utf-8")
++KVM_EXT_H = (ROOT / "hw/femu/kvm_ext.h").read_text(encoding="utf-8")
++KERNEL_ROOT = ROOT.parent / "CylonLinux"
++KERNEL_MMU = (KERNEL_ROOT / "arch/x86/kvm/mmu/mmu.c").read_text(
++    encoding="utf-8"
++)
++KERNEL_KVM_MAIN = (KERNEL_ROOT / "virt/kvm/kvm_main.c").read_text(
++    encoding="utf-8"
++)
++BUFFER = (ROOT / "hw/femu/bbssd/buffer.c").read_text(encoding="utf-8")
++BUFFER_H = (ROOT / "hw/femu/bbssd/buffer.h").read_text(encoding="utf-8")
++FTL = (ROOT / "hw/femu/bbssd/ftl.c").read_text(encoding="utf-8")
++CXLSSD = (ROOT / "hw/femu/cxlssd/cxlssd.c").read_text(encoding="utf-8")
++FEMU = (ROOT / "hw/femu/femu.c").read_text(encoding="utf-8")
++FEMU_H = (ROOT / "include/hw/femu/femu.h").read_text(encoding="utf-8")
++NVME_ADMIN = (ROOT / "hw/femu/nvme-admin.c").read_text(encoding="utf-8")
++NVME_IO = (ROOT / "hw/femu/nvme-io.c").read_text(encoding="utf-8")
++
++
++def function_body(source: str, signature: str, *, last: bool = False) -> str:
++    start = source.rindex(signature) if last else source.index(signature)
++    brace = source.index("{", start)
++    depth = 0
++    for pos in range(brace, len(source)):
++        if source[pos] == "{":
++            depth += 1
++        elif source[pos] == "}":
++            depth -= 1
++            if depth == 0:
++                return source[brace + 1 : pos]
++    raise AssertionError(f"unterminated function: {signature}")
++
++
++class SpteCoherenceContract(unittest.TestCase):
++    def test_next_n_is_demand_miss_triggered_without_private_hint_abi(self) -> None:
++        combined = "\n".join((FTL, CXLSSD, FEMU, FEMU_H, KVM_EXT, KVM_EXT_H))
++        for forbidden in (
++            "CXL_PREFETCH",
++            "cxl_async_sw_prefetch",
++            "KVM_EXIT_CYLON_PREFETCH",
++            "KVM_MEM_CYLON_PREFETCH",
++            "cylon_prefetch",
++        ):
++            self.assertNotIn(forbidden, combined)
++        body = function_body(FTL, "static void *ftl_thread(", last=True)
++        demand_fill = body.index("cylon_cxl_pending_get_or_create(")
++        next_n = body.index("schedule_next_n_prefetches(", demand_fill)
++        self.assertLess(demand_fill, next_n)
++        self.assertIn("if (read)", body[demand_fill:next_n])
++
++    def test_direct_to_mmio_store_precedes_synchronous_flush(self) -> None:
++        body = function_body(KVM_EXT, "int femu_kvm_spte_set_mmio_flag")
++        validation = body.index("validate_spte_gfn(gfn, lpn)")
++        store = body.index("qatomic_set_mb(sptep, make_mmio_spte(gfn))")
++        batch = body.index("if (spte_batch.active)", store)
++        flush = body.index("kvm_flush_spte_tlb(gfn, lpn)")
++        failure = body.index("spte_fail_closed", flush)
++        self.assertLess(validation, store)
++        self.assertLess(store, batch)
++        self.assertLess(flush, batch)
++        self.assertLess(flush, failure)
++
++    def test_compat_windows_never_skip_single_page_flush(self) -> None:
++        self.assertNotIn("KVM_FLUSH_SPTE_BATCH", KVM_EXT + KVM_EXT_H)
++        body = function_body(KVM_EXT, "int femu_kvm_spte_set_mmio_flag")
++        flush = body.index("kvm_flush_spte_tlb(gfn, lpn)")
++        self.assertIsNone(re.search(r"\breturn\b", body[:flush]))
++        self.assertIn("spte_batch.pages++", body[flush:])
++        self.assertIn("spte_batch.flushes++", body[flush:])
++        self.assertIn("KVM_SET_SPTE_FLAG", KERNEL_KVM_MAIN)
++
++    def test_digest_is_opt_out_without_weakening_drain(self) -> None:
++        stats = function_body(CXLSSD, "static uint16_t get_lsa")
++        self.assertIn('"cxl-stats-map-digest"', FEMU)
++        call = stats.index("req_ftl(n, FTL_MAP_DIGEST, &map_digest)")
++        guard = stats.rindex("if (n->cxl_stats_map_digest)", 0, call)
++        self.assertLess(stats.index("req_ftl(n, BUF_PRINT_STAT, NULL)"), guard)
++        self.assertIn("FTL mapping digest: disabled (no mapping scan)", stats)
++        self.assertNotIn("/home/necsst/cxlssd_buffer.txt", CXLSSD)
++
++    def test_nextn_skips_before_nand_and_is_not_recursive(self) -> None:
++        prefetch = function_body(FTL, "static void schedule_next_n_prefetches")
++        nand = prefetch.index("ssd_advance_status")
++        for check in ("buffer_lookup_entry", "cylon_cxl_pending_lookup", "mapped_ppa", "buffer_reserve_fill_slot"):
++            self.assertLess(prefetch.index(check), nand)
++        self.assertNotIn("schedule_next_n_prefetches", prefetch)
++
++    def test_flush_ioctl_requests_single_gfn_invalidation(self) -> None:
++        body = function_body(KVM_EXT, "static int kvm_flush_spte_tlb")
++        self.assertIn(".gpa = gfn << PAGE_SHIFT", body)
++        self.assertIn(".flag = 0", body)
++        self.assertIn("KVM_SET_SPTE_FLAG", body)
++        self.assertNotIn("qatomic_set_mb", body)
++
++    def test_mmio_to_direct_is_an_ordered_atomic_store(self) -> None:
++        body = function_body(KVM_EXT, "int femu_kvm_spte_clear_mmio_flag")
++        self.assertLess(
++            body.index("validate_spte_gfn(gfn, lpn)"),
++            body.index("qatomic_set_mb"),
++        )
++        self.assertIn("qatomic_set_mb(sptep, make_direct_spte(lpn))", body)
++        self.assertNotIn("kvm_flush_spte_tlb", body)
++
++    def test_no_plain_spte_store_remains(self) -> None:
++        self.assertIsNone(re.search(r"(?m)^\s*\*sptep\s*=", KVM_EXT))
++
++    def test_spte_lookup_checks_bounds_and_alignment(self) -> None:
++        body = function_body(KVM_EXT, "static u64 *dualslot_get_sptep")
++        for required in (
++            "lpn >= (femu->mbe->size >> PAGE_SHIFT)",
++            "idx >= (size_t)spt.n",
++            "lpn - chunk_base >= chunk_entries",
++            "(uintptr_t)sptep % sizeof(*sptep)",
++        ):
++            self.assertIn(required, body)
++
++    def test_cache_clear_invalidates_before_free_and_destroys_old_trees(
++        self,
++    ) -> None:
++        helper = function_body(BUFFER, "static void buffer_clear_active_entry")
++        self.assertLess(helper.index("direct_mr_del"), helper.index("free(entry)"))
++
++        clear = function_body(BUFFER, "void buffer_clear(")
++        self.assertIn("QTAILQ_EMPTY(&set->small)", clear)
++        self.assertIn("QTAILQ_EMPTY(&set->ghost)", clear)
++        self.assertIn("g_tree_destroy(buffer->tree)", clear)
++        self.assertIn("g_tree_destroy(buffer->ghost_tree)", clear)
++
++    def test_ftl_never_completes_before_cache_transition_returns(self) -> None:
++        publish = function_body(FTL, "static void publish_cxl_pending_fill")
++        retire = function_body(FTL, "static void retire_cxl_pending_fill")
++        ready = function_body(
++            FTL, "static void complete_ready_cxl_pending_fills"
++        )
++        self.assertIn("buffer_insert_fill_entry", publish)
++        self.assertIn("complete_cxl_req(waiter)", retire)
++        self.assertLess(
++            ready.index("femu_kvm_spte_batch_end"),
++            ready.index("retire_cxl_pending_fill"),
++        )
++
++        body = function_body(FTL, "static void *ftl_thread(", last=True)
++
++        control = body.index("case BUF_CLEAR:")
++        control_drain = body.rindex(
++            "drain_cxl_pending_fills(buffer, &pending)", 0, control
++        )
++        control_clear = body.index("buffer_clear(buffer)", control)
++        control_complete = body.index("complete_cxl_req(creq)", control_clear)
++        self.assertLess(control_drain, control_clear)
++        self.assertLess(control_clear, control_complete)
++
++        lookup = body.index("cylon_cxl_pending_lookup(&pending, lpn)")
++        nand_schedule = body.index("ssd_advance_status(ssd, &ppa", lookup)
++        schedule = body.index("cylon_cxl_pending_get_or_create(", nand_schedule)
++        add_waiter = body.index(
++            "cylon_cxl_pending_add_waiter(fill, creq)", schedule
++        )
++        self.assertLess(lookup, nand_schedule)
++        self.assertLess(nand_schedule, schedule)
++        self.assertLess(schedule, add_waiter)
++        # The FTL request loop may touch an existing resident entry on a hit,
++        # but a miss must never allocate/publish one before the ready-time
++        # completion helper runs.
++        self.assertNotIn("buffer_entry_init(buffer, lpn)", body)
++
++    def test_mmio_read_observes_data_only_after_fill_completion(self) -> None:
++        read = function_body(CXLSSD, "static MemTxResult cxlssd_mem_read")
++        self.assertLess(
++            read.index("wait_for_buf_update(n, addr, CXL_READ)"),
++            read.index("memcpy(data, backend_addr, size)"),
++        )
++
++        wait = function_body(CXLSSD, "static void wait_for_buf_update")
++        self.assertIn("qemu_mutex_iothread_locked()", wait)
++        self.assertIn("qemu_mutex_unlock_iothread()", wait)
++        self.assertIn("cylon_cxl_request_wait", wait)
++        self.assertNotIn("while (now < expire_time)", wait)
++
++    def test_shutdown_orders_producers_before_ftl_and_ring_teardown(self) -> None:
++        shutdown = function_body(CXLSSD, "static void cxlssd_exit")
++        close = shutdown.index("n->cxl_accept_requests = false")
++        pollers = shutdown.index("nvme_quiesce_pollers(n)")
++        ftl = shutdown.index("ssd_reset(n)")
++        memslot = shutdown.index("femu_kvm_del_user_memory_region(n)")
++        ring = shutdown.index("femu_ring_free(n->cxl_req)")
++        self.assertLess(close, pollers)
++        self.assertLess(pollers, ftl)
++        self.assertLess(ftl, memslot)
++        self.assertLess(memslot, ring)
++
++        reset = function_body(FTL, "void ssd_reset")
++        self.assertLess(
++            reset.index("qemu_thread_join(&ssd->ftl_thread)"),
++            reset.index("buffer_clear(&ssd->dram_buffer)"),
++        )
++        self.assertIn("while (qatomic_read(&n->poller_on))", NVME_IO)
++        self.assertIn("qatomic_set(&n->poller_on, true)", NVME_ADMIN)
++        self.assertIn("void nvme_quiesce_pollers", FEMU)
++
++    def test_cxl_path_counters_cover_and_close_the_stats_window(self) -> None:
++        for field in (
++            "cxl_mmio_read_callbacks",
++            "cxl_skip_ftl_bypasses",
++            "cxl_mapped_nand_reads",
++            "cxl_unmapped_read_alloc_writes",
++            "cxl_modeled_nand_wait_ns",
++            "cxl_pending_demand_joins",
++            "cxl_pending_fill_completions",
++            "cxl_pending_inflight_peak",
++            "cxl_pending_current",
++            "cxl_prefetch_scheduled",
++            "cxl_prefetch_nand_reads",
++            "cxl_demand_joined_prefetch_fill",
++            "cxl_tlb_batch_pages",
++            "cxl_tlb_batch_flushes",
++        ):
++            self.assertIn(f"uint64_t {field};", BUFFER_H)
++
++        read = function_body(CXLSSD, "static MemTxResult cxlssd_mem_read")
++        self.assertIn("qatomic_inc(&buffer->cxl_mmio_read_callbacks)", read)
++        self.assertIn("qatomic_inc(&buffer->cxl_skip_ftl_bypasses)", read)
++
++        ftl = function_body(FTL, "static void *ftl_thread(", last=True)
++        self.assertIn("qatomic_inc(&buffer->cxl_mapped_nand_reads)", ftl)
++        self.assertIn("&buffer->cxl_unmapped_read_alloc_writes", ftl)
++        self.assertIn("qatomic_add(&buffer->cxl_modeled_nand_wait_ns, lat)", ftl)
++        self.assertIn("qatomic_inc(&buffer->cxl_prefetch_nand_reads)", FTL)
++        self.assertIn("record_cxl_tlb_batch", ftl)
++
++        stats = function_body(CXLSSD, "static uint16_t get_lsa")
++        for field in (
++            "cxl_mmio_read_callbacks",
++            "cxl_skip_ftl_bypasses",
++            "cxl_mapped_nand_reads",
++            "cxl_unmapped_read_alloc_writes",
++            "cxl_modeled_nand_wait_ns",
++            "cxl_pending_demand_joins",
++            "cxl_pending_fill_completions",
++            "cxl_pending_inflight_peak",
++        ):
++            self.assertIn(f"qatomic_xchg(&buffer->{field}, 0)", stats)
++        self.assertIn("qatomic_read(&buffer->cxl_pending_current)", stats)
++        self.assertIn("CXL pending fill:", stats)
++
++        clear = function_body(BUFFER, "void buffer_clear(")
++        self.assertIn("qatomic_set(&buffer->cxl_mmio_read_callbacks, 0)", clear)
++        self.assertIn("qatomic_set(&buffer->cxl_modeled_nand_wait_ns, 0)", clear)
++        self.assertIn("qatomic_set(&buffer->cxl_pending_current, 0)", clear)
++
++
++if __name__ == "__main__":
++    unittest.main()
