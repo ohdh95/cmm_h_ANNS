@@ -1,0 +1,19 @@
+{
+  "source_origin": "/home/ohdh95/graduate_work/DiskANN-bigann-v11-layout",
+  "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+  "git_status": " M apps/search_disk_index.cpp\n",
+  "untracked_source_included": [],
+  "local_patch_applied": true,
+  "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+  "gperftools_vendored": false,
+  "build_origin": "/home/ohdh95/graduate_work/.build/diskann-bigann-v11-layout",
+  "measured_patch_match": "exact tracked+untracked patch",
+  "measured_patch_origin": "results/raw/Paper-Layout-V11-Repeat/layout-v11-repeat-0919-a1/BIGANN360M/source.patch",
+  "binary": {
+    "source": "/home/ohdh95/graduate_work/.build/diskann-bigann-v11-layout/apps/search_disk_index",
+    "bytes": 7949608,
+    "mtime_ns": 1789713959095125509,
+    "github_upload": false
+  },
+  "ldd_exit_code": 0
+}

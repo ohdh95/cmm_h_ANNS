@@ -1,0 +1,22 @@
+diff --git a/apps/search_disk_index.cpp b/apps/search_disk_index.cpp
+index 9b812f7..64ea7e9 100644
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -344,7 +344,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         auto stats = std::make_unique<diskann::QueryStats[]>(query_num);
+ 
+         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+-        if (formal_plan)
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_ready_go_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+         _pFlashIndex->cmmh_helper_wait_idle();
+         _pFlashIndex->cmmh_helper_reset_metrics();
+@@ -642,7 +642,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+                       << " ids_path=" << std::quoted(diskann::query_result_ids_path(result_output_prefix, L))
+                       << " dists_path=" << std::quoted(diskann::query_result_dists_path(result_output_prefix, L))
+                       << " publication=no-overwrite" << std::endl;
+-        if (formal_plan)
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_measured_ack_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+     }
+ 

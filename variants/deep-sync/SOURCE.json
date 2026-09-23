@@ -1,0 +1,21 @@
+{
+  "source_origin": "/home/ohdh95/graduate_work/DiskANN-deep180m-sync",
+  "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+  "git_status": " M apps/search_disk_index.cpp\n M include/fixed_record_layout_map.h\n M src/fixed_record_layout_map.cpp\n?? tests/deep_layout_map_test.cpp\n",
+  "untracked_source_included": [
+    "tests/deep_layout_map_test.cpp"
+  ],
+  "local_patch_applied": true,
+  "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+  "gperftools_vendored": false,
+  "build_origin": "/home/ohdh95/graduate_work/.build/diskann-deep180m-sync",
+  "measured_patch_match": "exact tracked patch; extra source files listed separately",
+  "measured_patch_origin": "results/raw/Paper07-DEEP180M/deep180m-0913-a1/search-a3/source.patch",
+  "binary": {
+    "source": "/home/ohdh95/graduate_work/.build/diskann-deep180m-sync/apps/search_disk_index",
+    "bytes": 7949608,
+    "mtime_ns": 1789295583953348127,
+    "github_upload": false
+  },
+  "ldd_exit_code": 0
+}

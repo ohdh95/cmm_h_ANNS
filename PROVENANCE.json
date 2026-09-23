@@ -1,0 +1,146 @@
+{
+  "created_utc": "2026-09-23T09:12:54.217963+00:00",
+  "originals_preserved": true,
+  "hashes_recomputed": false,
+  "rebuilt_or_reran_experiments": false,
+  "source_exclusions": [
+    "perf.data",
+    "AnyBuildLogs",
+    "rust/diskann/tests/data"
+  ],
+  "variants": {
+    "bigann-sync": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-bigann-v11-layout",
+      "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+      "git_status": " M apps/search_disk_index.cpp\n",
+      "untracked_source_included": [],
+      "local_patch_applied": true,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-bigann-v11-layout",
+      "measured_patch_match": "exact tracked+untracked patch",
+      "measured_patch_origin": "results/raw/Paper-Layout-V11-Repeat/layout-v11-repeat-0919-a1/BIGANN360M/source.patch",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-bigann-v11-layout/apps/search_disk_index",
+        "bytes": 7949608,
+        "mtime_ns": 1789713959095125509,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "deep-sync": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-deep180m-sync",
+      "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+      "git_status": " M apps/search_disk_index.cpp\n M include/fixed_record_layout_map.h\n M src/fixed_record_layout_map.cpp\n?? tests/deep_layout_map_test.cpp\n",
+      "untracked_source_included": [
+        "tests/deep_layout_map_test.cpp"
+      ],
+      "local_patch_applied": true,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-deep180m-sync",
+      "measured_patch_match": "exact tracked patch; extra source files listed separately",
+      "measured_patch_origin": "results/raw/Paper07-DEEP180M/deep180m-0913-a1/search-a3/source.patch",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-deep180m-sync/apps/search_disk_index",
+        "bytes": 7949608,
+        "mtime_ns": 1789295583953348127,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "helper": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp31-helper4-block0",
+      "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+      "git_status": "",
+      "untracked_source_included": [],
+      "local_patch_applied": false,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp31-helper4-block0-guestabi-frozen",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-exp31-helper4-block0-guestabi-frozen/apps/search_disk_index",
+        "bytes": 7949608,
+        "mtime_ns": 1788155746460017651,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "beam-sweep": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp42-beam-sweep",
+      "commit": "afd4879fdd5ff84db3c3fa5dac54577171adfba3",
+      "git_status": "",
+      "untracked_source_included": [],
+      "local_patch_applied": false,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp42-beam-sweep",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-exp42-beam-sweep/apps/search_disk_index",
+        "bytes": 7991528,
+        "mtime_ns": 1789028926742437911,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "query-nand": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp43-query-nand",
+      "commit": "b8cee82063ea5a327401c5ce4beffb57789df217",
+      "git_status": "",
+      "untracked_source_included": [],
+      "local_patch_applied": false,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp43-query-nand",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-exp43-query-nand/apps/search_disk_index",
+        "bytes": 8008752,
+        "mtime_ns": 1789047708587181855,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "page-trace": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp44-page-trace",
+      "commit": "b8cee82063ea5a327401c5ce4beffb57789df217",
+      "git_status": " M apps/search_disk_index.cpp\n M include/flash_index_runtime_config.h\n M src/pq_flash_index.cpp\n?? include/page_reference_trace.h\n",
+      "untracked_source_included": [
+        "include/page_reference_trace.h"
+      ],
+      "local_patch_applied": true,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp44-page-trace",
+      "measured_patch_match": "same tracked+untracked hunks; diff paths and abbreviated blob IDs normalized",
+      "measured_patch_origin": "results/raw/EXP-44-Page-Trace/trace-0911-a1/source.patch",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-exp44-page-trace/apps/search_disk_index",
+        "bytes": 8022984,
+        "mtime_ns": 1789091358464970458,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    },
+    "margo-page-count": {
+      "source_origin": "/home/ohdh95/graduate_work/DiskANN-margo-page-count",
+      "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+      "git_status": " M apps/search_disk_index.cpp\n M include/flash_index_runtime_config.h\n M src/fixed_record_layout_map.cpp\n M src/pq_flash_index.cpp\n?? include/page_reference_trace.h\n",
+      "untracked_source_included": [
+        "include/page_reference_trace.h"
+      ],
+      "local_patch_applied": true,
+      "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+      "gperftools_vendored": false,
+      "build_origin": "/home/ohdh95/graduate_work/.build/diskann-margo-page-count",
+      "measured_patch_match": "exact tracked patch; extra source files listed separately",
+      "measured_patch_origin": "results/raw/Paper-Layout-V11-Repeat/layout-v11-repeat-0919-a1/margo-page-access/source.patch",
+      "binary": {
+        "source": "/home/ohdh95/graduate_work/.build/diskann-margo-page-count/apps/search_disk_index",
+        "bytes": 7963400,
+        "mtime_ns": 1789744106062188032,
+        "github_upload": false
+      },
+      "ldd_exit_code": 0
+    }
+  }
+}

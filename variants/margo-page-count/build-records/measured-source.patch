@@ -1,0 +1,208 @@
+diff --git a/apps/search_disk_index.cpp b/apps/search_disk_index.cpp
+index 9b812f7..a60818a 100644
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "cmmh_cell_protocol.h"
+ #include "cmmh_index_backing.h"
++#include "page_reference_trace.h"
+ #include "cmmh_timing_policy.h"
+ #include "flash_index_runtime_config.h"
+ #include "index.h"
+@@ -342,9 +343,16 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         query_result_dists[test_id].resize(recall_at * query_num);
+ 
+         auto stats = std::make_unique<diskann::QueryStats[]>(query_num);
++        if (runtime_config.page_reference_trace)
++        {
++            diskann::PageReferenceTrace::require_absent(diskann::PageReferenceTrace::path(result_output_prefix, L));
++            runtime_config.page_reference_trace->reset(query_num);
++        }
+ 
+         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+-        if (formal_plan)
++        // Generic float/DEEP single-cell runs also need per-L cache barriers.
++        // The strict BigANN formal-plan validation remains unchanged.
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_ready_go_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+         _pFlashIndex->cmmh_helper_wait_idle();
+         _pFlashIndex->cmmh_helper_reset_metrics();
+@@ -366,6 +374,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+ #pragma omp parallel for schedule(dynamic, 1)
+         for (int64_t i = 0; i < (int64_t)query_num; i++)
+         {
++            if (runtime_config.page_reference_trace) runtime_config.page_reference_trace->begin_query(i);
+             if (!filtered_search)
+             {
+                 _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
+@@ -394,6 +403,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         // loads from crossing the controller's per-L cache/counter barrier.
+         _pFlashIndex->cmmh_helper_wait_idle();
+         uint64_t raw_batch_end_ns = 0;
++        if (runtime_config.page_reference_trace) runtime_config.page_reference_trace->validate();
+         std::chrono::steady_clock::time_point steady_batch_end;
+         if (raw_primary)
+         {
+@@ -618,6 +628,15 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         print_zero_copy_stage(1, "CPU1");
+         print_zero_copy_stage(2, "CPU2");
+         print_zero_copy_stage(3, "CPU3");
++        if (runtime_config.page_reference_trace)
++        {
++            const auto path = diskann::PageReferenceTrace::path(result_output_prefix, L);
++            runtime_config.page_reference_trace->save(path);
++            diskann::cout << "PAGE_REFERENCE_TRACE status=complete scope=logical-node-consumption"
++                          << " address_space=index-file-page not_cxl_transactions=1 timing_evidence=0"
++                          << " records=" << runtime_config.page_reference_trace->size()
++                          << " queries=" << query_num << " path=" << std::quoted(path) << std::endl;
++        }
+         const std::string raw_stats_file = diskann::raw_query_stats_path(result_output_prefix, L);
+         diskann::write_raw_query_stats_csv(raw_stats_file, cell_name, L, stats.get(), query_num, original_query_ids,
+                                            tsc_calibration, runtime_config.timing_policy);
+@@ -642,7 +661,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+                       << " ids_path=" << std::quoted(diskann::query_result_ids_path(result_output_prefix, L))
+                       << " dists_path=" << std::quoted(diskann::query_result_dists_path(result_output_prefix, L))
+                       << " publication=no-overwrite" << std::endl;
+-        if (formal_plan)
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_measured_ack_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+     }
+ 
+@@ -676,6 +695,8 @@ int main(int argc, char **argv)
+     uint32_t cmmh_helper_queue_depth = 0;
+     uint32_t cmmh_helper_lookahead = 0;
+     bool cmmh_wait_for_go = false;
++    bool page_reference_trace = false;
++    uint64_t page_trace_max_records = 12000000;
+     bool query_file_supplied = false;
+     bool gt_file_supplied = false;
+     bool query_ids_file_supplied = false;
+@@ -716,6 +737,10 @@ int main(int argc, char **argv)
+ 
+         // Optional parameters
+         po::options_description optional_configs("Optional");
++        optional_configs.add_options()("page_reference_trace", po::bool_switch(&page_reference_trace),
++            "T1 logical page trace; instrumented timing is NOT performance evidence");
++        optional_configs.add_options()("page_trace_max_records", po::value<uint64_t>(&page_trace_max_records)->default_value(12000000),
++            "Preallocated trace record limit; overflow invalidates the pass");
+         optional_configs.add_options()("query_file", po::value<std::string>(&query_file),
+                                        "Global query file for single-cell mode; formal V2 stores it per cell");
+         optional_configs.add_options()("gt_file", po::value<std::string>(&gt_file)->default_value(std::string("null")),
+@@ -1076,6 +1101,12 @@ int main(int argc, char **argv)
+         }
+ 
+         std::shared_ptr<diskann::CmmhIndexBacking> cmmh_backing;
++        if (page_reference_trace &&
++            (storage_backend != "cmmh" || num_threads != 1 || cmmh_cpu_prefetch || W == 0 ||
++             num_nodes_to_cache != 0 || use_reorder_data || !query_filters.empty() ||
++             !cmmh_cell_plan.empty() || WARMUP_ENABLED || !page_trace_max_records || cmmh_helper_config.enabled ||
++             cmmh_helper_pair_smoke || cmmh_helper_paired_formal || cmmh_helper_block0_formal))
++            throw std::invalid_argument("page trace requires single-cell CMM-H T1 fixed W, no cache/prefetch/helper/filter/reorder/warmup");
+         diskann::FlashIndexBackend backend = diskann::FlashIndexBackend::Ssd;
+         if (storage_backend == "cmmh")
+         {
+@@ -1225,6 +1256,8 @@ int main(int argc, char **argv)
+             runtime_config.timing_policy = cmmh_timing_policy;
+             runtime_config.layout_map_file = cell.layout_map_file;
+             runtime_config.cmmh_backing = cmmh_backing;
++            if (page_reference_trace)
++                runtime_config.page_reference_trace = std::make_shared<diskann::PageReferenceTrace>(page_trace_max_records);
+ 
+             int cell_result = -1;
+             if (!query_filters.empty() && label_type == "ushort")
+diff --git a/include/flash_index_runtime_config.h b/include/flash_index_runtime_config.h
+index 8830a82..29e4d36 100644
+--- a/include/flash_index_runtime_config.h
++++ b/include/flash_index_runtime_config.h
+@@ -13,6 +13,7 @@ namespace diskann
+ {
+ 
+ class CmmhIndexBacking;
++class PageReferenceTrace;
+ 
+ enum class FlashIndexBackend
+ {
+@@ -29,6 +30,7 @@ struct FlashIndexRuntimeConfig
+     CmmhTimingPolicy timing_policy = CmmhTimingPolicy::CpuidInvariantTscV1;
+     std::string layout_map_file;
+     std::shared_ptr<CmmhIndexBacking> cmmh_backing;
++    std::shared_ptr<PageReferenceTrace> page_reference_trace;
+ };
+ 
+ } // namespace diskann
+diff --git a/src/fixed_record_layout_map.cpp b/src/fixed_record_layout_map.cpp
+index 0b71055..d28943d 100644
+--- a/src/fixed_record_layout_map.cpp
++++ b/src/fixed_record_layout_map.cpp
+@@ -115,10 +115,10 @@ void FixedRecordLayoutMap::load(const std::string &partition_file)
+     const uint64_t records_per_page = read_u64_le(input, "records_per_page");
+     const uint64_t pages = read_u64_le(input, "page_count");
+     const uint64_t nodes = read_u64_le(input, "node_count");
+-    if (records_per_page != RECORDS_PER_PAGE)
++    if (records_per_page != 8 && records_per_page != 16)
+     {
+         std::ostringstream message;
+-        message << "FixedRecordLayoutMap: records_per_page=" << records_per_page << ", expected " << RECORDS_PER_PAGE;
++        message << "FixedRecordLayoutMap: records_per_page=" << records_per_page << ", expected 8 or 16";
+         throw std::invalid_argument(message.str());
+     }
+     if (nodes == 0 || nodes > std::numeric_limits<uint32_t>::max())
+@@ -231,11 +231,12 @@ void FixedRecordLayoutMap::validate_index_geometry(uint64_t node_count, uint64_t
+     {
+         throw std::invalid_argument("FixedRecordLayoutMap: index and mapping node counts differ");
+     }
+-    if (record_bytes != RECORD_BYTES || records_per_page != RECORDS_PER_PAGE || records_per_page_ != RECORDS_PER_PAGE ||
++    if ((record_bytes != 256 && record_bytes != 512) || record_bytes * records_per_page != PAGE_BYTES ||
++        records_per_page_ != records_per_page ||
+         page_bytes != PAGE_BYTES)
+     {
+         throw std::invalid_argument(
+-            "FixedRecordLayoutMap: mapping requires 256-byte records and 16 records per 4096-byte page");
++            "FixedRecordLayoutMap: mapping requires 256/512-byte records and 16/8 records per 4096-byte page");
+     }
+ }
+ 
+@@ -255,7 +256,9 @@ uint64_t FixedRecordLayoutMap::physical_slot(uint64_t logical_id) const
+ 
+ uint64_t FixedRecordLayoutMap::physical_byte_offset(uint64_t logical_id) const
+ {
+-    return checked_add(PAGE_BYTES, checked_multiply(physical_slot(logical_id), RECORD_BYTES, "byte offset"),
++    if (!enabled())
++        throw std::out_of_range("FixedRecordLayoutMap: logical ID is not mapped");
++    return checked_add(PAGE_BYTES, checked_multiply(physical_slot(logical_id), PAGE_BYTES / records_per_page_, "byte offset"),
+                        "byte offset");
+ }
+ 
+diff --git a/src/pq_flash_index.cpp b/src/pq_flash_index.cpp
+index f5ce715..e02803e 100644
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -8,6 +8,7 @@
+ #include "pq_scratch.h"
+ #include "pq_flash_index.h"
+ #include "cmmh_index_backing.h"
++#include "page_reference_trace.h"
+ #include "cosine_similarity.h"
+ #include "monotonic_raw_clock.h"
+ #include "serialized_tsc.h"
+@@ -1568,6 +1569,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+                 unsigned int _compute_cpu_start, _compute_cpu_end;
+                 unsigned long long _compute_start = 0, _compute_end = 0;
+                 char *node_disk_buf = frontier_nhood.second;
++                if (_runtime_config.page_reference_trace)
++                    _runtime_config.page_reference_trace->record(frontier_nhood.first,
++                        static_cast<uint64_t>(node_disk_buf - static_cast<char *>(mem_index)), _max_node_len);
+                 uint32_t *node_buf = (uint32_t *)((char *)node_disk_buf + _disk_bytes_per_point);
+                 uint32_t *node_nbrs = (uint32_t *)node_buf + 1;
+                 T *node_fp_coords = offset_to_node_coords(node_disk_buf);
+@@ -1685,6 +1689,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+                 asm volatile("" ::: "memory");
+ 
+                 // 256 byte
++                if (_runtime_config.page_reference_trace)
++                    _runtime_config.page_reference_trace->record(frontier_nhood.first,
++                        static_cast<uint64_t>(node_disk_buf - static_cast<char *>(mem_index)), _max_node_len);
+                 memcpy(local_node_buf, node_disk_buf, _max_node_len);
+ 
+                 // 128 byte

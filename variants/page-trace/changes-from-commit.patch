@@ -1,0 +1,270 @@
+diff --git a/apps/search_disk_index.cpp b/apps/search_disk_index.cpp
+index bc28bde..3665780 100644
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -7,6 +7,7 @@
+ #include "cmmh_cell_protocol.h"
+ #include "cmmh_beam_sweep.h"
+ #include "cmmh_query_nand.h"
++#include "page_reference_trace.h"
+ #include "cmmh_index_backing.h"
+ #include "cmmh_timing_policy.h"
+ #include "flash_index_runtime_config.h"
+@@ -405,6 +406,11 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         query_result_dists[test_id].resize(recall_at * query_num);
+ 
+         auto stats = std::make_unique<diskann::QueryStats[]>(query_num);
++        if (runtime_config.page_reference_trace)
++        {
++            diskann::PageReferenceTrace::require_absent(diskann::PageReferenceTrace::path(pass_output_prefix, L));
++            runtime_config.page_reference_trace->reset(query_num);
++        }
+         std::unique_ptr<diskann::CmmhQueryNand> query_nand;
+         std::vector<diskann::QueryNandSample> query_nand_samples;
+         if (!runtime_config.query_nand_resource.empty())
+@@ -479,6 +485,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+ #pragma omp parallel for schedule(dynamic, 1)
+         for (int64_t i = 0; i < (int64_t)query_num; i++)
+         {
++            if (runtime_config.page_reference_trace) runtime_config.page_reference_trace->begin_query(i);
+             if (query_nand) query_nand_samples[i].before = query_nand->snapshot();
+             if (!filtered_search)
+             {
+@@ -506,6 +513,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+             if (query_nand) query_nand_samples[i].after = query_nand->snapshot();
+         }
+         uint64_t raw_batch_end_ns = 0;
++        if (runtime_config.page_reference_trace) runtime_config.page_reference_trace->validate();
+         std::chrono::steady_clock::time_point steady_batch_end;
+         if (raw_primary)
+         {
+@@ -742,6 +750,15 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         print_zero_copy_stage(1, "CPU1");
+         print_zero_copy_stage(2, "CPU2");
+         print_zero_copy_stage(3, "CPU3");
++        if (runtime_config.page_reference_trace)
++        {
++            const auto path = diskann::PageReferenceTrace::path(pass_output_prefix, L);
++            runtime_config.page_reference_trace->save(path);
++            diskann::cout << "PAGE_REFERENCE_TRACE status=complete scope=logical-node-consumption"
++                          << " address_space=index-file-page not_cxl_transactions=1 timing_evidence=0"
++                          << " records=" << runtime_config.page_reference_trace->size()
++                          << " queries=" << query_num << " path=" << std::quoted(path) << std::endl;
++        }
+         if (query_nand)
+         {
+             const auto path = diskann::query_nand_path(pass_output_prefix, L);
+@@ -802,6 +819,8 @@ int main(int argc, char **argv)
+     bool cmmh_cpu_prefetch = false;
+     bool cmmh_wait_for_go = false;
+     bool exp33_wait_for_go = false;
++    bool page_reference_trace = false;
++    uint64_t page_trace_max_records = 8000000;
+     bool query_file_supplied = false;
+     bool gt_file_supplied = false;
+     bool query_ids_file_supplied = false;
+@@ -840,6 +859,10 @@ int main(int argc, char **argv)
+ 
+         // Optional parameters
+         po::options_description optional_configs("Optional");
++        optional_configs.add_options()("page_reference_trace", po::bool_switch(&page_reference_trace),
++            "EXP44 T1 logical page trace; instrumented timing is NOT performance evidence");
++        optional_configs.add_options()("page_trace_max_records", po::value<uint64_t>(&page_trace_max_records)->default_value(8000000),
++            "Preallocated trace record limit; overflow fails the pass, never truncates silently");
+         optional_configs.add_options()("cmmh_query_nand_resource", po::value<std::string>(&query_nand_resource),
+             "EXP43 opt-in T1 CXL-demand NAND telemetry: explicit guest PCI sysfs resource0; empty disables");
+         optional_configs.add_options()("query_file", po::value<std::string>(&query_file),
+@@ -1192,6 +1215,12 @@ int main(int argc, char **argv)
+         }
+ 
+         std::shared_ptr<diskann::CmmhIndexBacking> cmmh_backing;
++        if (page_reference_trace &&
++            (storage_backend != "cmmh" || num_threads != 1 || cmmh_cpu_prefetch || W == 0 ||
++             num_nodes_to_cache != 0 || host_cache_options.capacity_mib != 0 || use_reorder_data ||
++             !query_filters.empty() || !query_nand_resource.empty() || !beamwidth_sweep.empty() ||
++             !cmmh_cell_plan.empty() || WARMUP_ENABLED || !page_trace_max_records))
++            throw std::invalid_argument("page trace requires single-cell CMM-H T1 fixed W, no cache/prefetch/filter/reorder/warmup/telemetry");
+         if (!query_nand_resource.empty() &&
+             (storage_backend != "cmmh" || num_threads != 1 || cmmh_cpu_prefetch ||
+              !beamwidth_sweep.empty() || !exp33_wait_for_go || W == 0))
+@@ -1339,6 +1368,12 @@ int main(int argc, char **argv)
+             runtime_config.layout_map_file = cell.layout_map_file;
+             runtime_config.query_nand_resource = query_nand_resource;
+             runtime_config.cmmh_backing = cmmh_backing;
++            if (page_reference_trace)
++            {
++                runtime_config.page_reference_trace = std::make_shared<diskann::PageReferenceTrace>(page_trace_max_records);
++                diskann::cout << "PAGE_REFERENCE_TRACE_CONFIG enabled=1 capacity=" << page_trace_max_records
++                              << " scope=logical-node-consumption timing_evidence=0" << std::endl;
++            }
+ 
+             int cell_result = -1;
+             if (!query_filters.empty() && label_type == "ushort")
+diff --git a/include/flash_index_runtime_config.h b/include/flash_index_runtime_config.h
+index fde9826..5e31341 100644
+--- a/include/flash_index_runtime_config.h
++++ b/include/flash_index_runtime_config.h
+@@ -12,6 +12,7 @@ namespace diskann
+ {
+ 
+ class CmmhIndexBacking;
++class PageReferenceTrace;
+ 
+ enum class FlashIndexBackend
+ {
+@@ -28,6 +29,7 @@ struct FlashIndexRuntimeConfig
+     std::string layout_map_file;
+     std::string query_nand_resource;
+     std::shared_ptr<CmmhIndexBacking> cmmh_backing;
++    std::shared_ptr<PageReferenceTrace> page_reference_trace;
+ };
+ 
+ } // namespace diskann
+diff --git a/src/pq_flash_index.cpp b/src/pq_flash_index.cpp
+index 8223e2b..a41ce1a 100644
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -8,6 +8,7 @@
+ #include "pq_scratch.h"
+ #include "pq_flash_index.h"
+ #include "cmmh_index_backing.h"
++#include "page_reference_trace.h"
+ #include "cosine_similarity.h"
+ #include "monotonic_raw_clock.h"
+ #include "serialized_tsc.h"
+@@ -1573,6 +1574,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+                 unsigned int _compute_cpu_start, _compute_cpu_end;
+                 unsigned long long _compute_start = 0, _compute_end = 0;
+                 char *node_disk_buf = frontier_nhood.second;
++                if (_runtime_config.page_reference_trace)
++                    _runtime_config.page_reference_trace->record(frontier_nhood.first,
++                        static_cast<uint64_t>(node_disk_buf - static_cast<char *>(mem_index)), _max_node_len);
+                 uint32_t *node_buf = (uint32_t *)((char *)node_disk_buf + _disk_bytes_per_point);
+                 uint32_t *node_nbrs = (uint32_t *)node_buf + 1;
+                 T *node_fp_coords = offset_to_node_coords(node_disk_buf);
+@@ -1690,6 +1694,9 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+                 asm volatile("" ::: "memory");
+ 
+                 // 256 byte
++                if (_runtime_config.page_reference_trace)
++                    _runtime_config.page_reference_trace->record(frontier_nhood.first,
++                        static_cast<uint64_t>(node_disk_buf - static_cast<char *>(mem_index)), _max_node_len);
+                 memcpy(local_node_buf, node_disk_buf, _max_node_len);
+ 
+                 // 128 byte
+diff --git a/include/page_reference_trace.h b/include/page_reference_trace.h
+new file mode 100644
+index 0000000..52a445f
+--- /dev/null
++++ b/include/page_reference_trace.h
+@@ -0,0 +1,110 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT license.
++#pragma once
++
++#include <cerrno>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace diskann
++{
++// Logical node-consumption trace, NOT a CPU-load/CXL-transaction trace.
++// T1 only. No allocation or file I/O in record(); overflow invalidates the pass.
++class PageReferenceTrace
++{
++  public:
++    struct Record { uint32_t query; uint32_t node; uint64_t file_page; };
++    static_assert(sizeof(Record) == 16, "trace record ABI");
++    explicit PageReferenceTrace(uint64_t capacity) : records_(checked_capacity(capacity)) {}
++
++    void reset(uint64_t queries)
++    {
++        if (!queries || queries > std::numeric_limits<uint32_t>::max())
++            throw std::invalid_argument("page trace query count out of range");
++        query_count_ = queries;
++        count_ = 0;
++        begun_ = 0;
++        failed_ = false;
++    }
++    void begin_query(uint64_t query) noexcept
++    {
++        if (query != begun_ || query >= query_count_) failed_ = true;
++        query_ = static_cast<uint32_t>(query);
++        ++begun_;
++    }
++    void record(uint32_t node, uint64_t file_offset, uint64_t bytes) noexcept
++    {
++        // This experiment intentionally supports one-page fixed records only.
++        // Do not invent the access order of multi-page node implementations.
++        if (!bytes || bytes > 4096 || file_offset % 4096 + bytes > 4096 ||
++            !begun_ || begun_ > query_count_ || count_ >= records_.size())
++        {
++            failed_ = true;
++            return;
++        }
++        records_[count_++] = {query_, node, file_offset / 4096};
++    }
++    uint64_t size() const noexcept { return count_; }
++    void validate() const
++    {
++        if (failed_ || !count_ || begun_ != query_count_)
++            throw std::runtime_error("invalid/incomplete page trace: overflow, query order, or multi-page record");
++    }
++    static std::string path(const std::string &prefix, uint32_t l)
++    { return prefix + "_" + std::to_string(l) + "_page_trace.bin"; }
++    static void require_absent(const std::string &path)
++    {
++        struct stat st;
++        if (::lstat(path.c_str(), &st) == 0 || errno != ENOENT)
++            throw std::runtime_error("page trace output already exists or cannot be inspected: " + path);
++    }
++    void save(const std::string &path) const
++    {
++        validate();
++        const uint32_t endian = 1;
++        if (*reinterpret_cast<const unsigned char *>(&endian) != 1)
++            throw std::runtime_error("page trace serialization requires little endian");
++        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++        if (fd < 0) throw std::runtime_error("cannot create exclusive page trace: " + path);
++        try
++        {
++            const char magic[8] = {'D','P','G','T','R','C','1',0};
++            const uint64_t header[6] = {1, 56, 16, 4096, query_count_, count_};
++            write_all(fd, magic, sizeof(magic));
++            write_all(fd, header, sizeof(header));
++            write_all(fd, records_.data(), count_ * sizeof(Record));
++            if (::fsync(fd)) throw std::runtime_error("page trace fsync failed");
++        }
++        catch (...) { ::close(fd); throw; } // retain any partial artifact for diagnosis
++        if (::close(fd)) throw std::runtime_error("page trace close failed");
++    }
++  private:
++    static size_t checked_capacity(uint64_t n)
++    {
++        if (!n || n > std::numeric_limits<size_t>::max() / sizeof(Record))
++            throw std::invalid_argument("page trace capacity out of range");
++        return static_cast<size_t>(n);
++    }
++    static void write_all(int fd, const void *data, size_t bytes)
++    {
++        const auto *p = static_cast<const char *>(data);
++        while (bytes)
++        {
++            const ssize_t n = ::write(fd, p, bytes);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) throw std::runtime_error("page trace short write");
++            p += n; bytes -= static_cast<size_t>(n);
++        }
++    }
++    std::vector<Record> records_;
++    uint64_t count_ = 0, query_count_ = 0, begun_ = 0;
++    uint32_t query_ = 0;
++    bool failed_ = false;
++};
++} // namespace diskann

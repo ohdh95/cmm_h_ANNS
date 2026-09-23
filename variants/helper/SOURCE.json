@@ -1,0 +1,17 @@
+{
+  "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp31-helper4-block0",
+  "commit": "a0cfa9c26aba6434e25b4c05105159e93ac67655",
+  "git_status": "",
+  "untracked_source_included": [],
+  "local_patch_applied": false,
+  "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+  "gperftools_vendored": false,
+  "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp31-helper4-block0-guestabi-frozen",
+  "binary": {
+    "source": "/home/ohdh95/graduate_work/.build/diskann-exp31-helper4-block0-guestabi-frozen/apps/search_disk_index",
+    "bytes": 7949608,
+    "mtime_ns": 1788155746460017651,
+    "github_upload": false
+  },
+  "ldd_exit_code": 0
+}

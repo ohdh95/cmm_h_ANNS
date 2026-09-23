@@ -1,0 +1,17 @@
+{
+  "source_origin": "/home/ohdh95/graduate_work/DiskANN-exp42-beam-sweep",
+  "commit": "afd4879fdd5ff84db3c3fa5dac54577171adfba3",
+  "git_status": "",
+  "untracked_source_included": [],
+  "local_patch_applied": false,
+  "gperftools_gitlink": "160000 commit fe85bbdf4cb891a67a8e2109c1c22a33aa958c7e\tgperftools",
+  "gperftools_vendored": false,
+  "build_origin": "/home/ohdh95/graduate_work/.build/diskann-exp42-beam-sweep",
+  "binary": {
+    "source": "/home/ohdh95/graduate_work/.build/diskann-exp42-beam-sweep/apps/search_disk_index",
+    "bytes": 7991528,
+    "mtime_ns": 1789028926742437911,
+    "github_upload": false
+  },
+  "ldd_exit_code": 0
+}

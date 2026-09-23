@@ -1,0 +1,51 @@
+diff --git a/apps/search_disk_index.cpp b/apps/search_disk_index.cpp
+index 9b812f7..6fe30f3 100644
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -344,7 +344,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         auto stats = std::make_unique<diskann::QueryStats[]>(query_num);
+ 
+         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+-        if (formal_plan)
++        // Generic float/DEEP single-cell runs also need per-L cache barriers.
++        // The strict BigANN formal-plan validation remains unchanged.
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_ready_go_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+         _pFlashIndex->cmmh_helper_wait_idle();
+         _pFlashIndex->cmmh_helper_reset_metrics();
+@@ -642,7 +644,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+                       << " ids_path=" << std::quoted(diskann::query_result_ids_path(result_output_prefix, L))
+                       << " dists_path=" << std::quoted(diskann::query_result_dists_path(result_output_prefix, L))
+                       << " publication=no-overwrite" << std::endl;
+-        if (formal_plan)
++        if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
+             diskann::cmmh_l_measured_ack_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
+     }
+ 
+diff --git a/include/fixed_record_layout_map.h b/include/fixed_record_layout_map.h
+index 69d645a..8f7dd57 100644
+--- a/include/fixed_record_layout_map.h
++++ b/include/fixed_record_layout_map.h
+@@ -15,7 +15,8 @@ namespace diskann
+ class FixedRecordLayoutMap
+ {
+   public:
+-    static constexpr uint64_t RECORD_BYTES = 256;
++    // Dedicated DEEP96-float/R31 experiment build; original BIGANN worktree is unchanged.
++    static constexpr uint64_t RECORD_BYTES = 512;
+     static constexpr uint64_t PAGE_BYTES = 4096;
+     static constexpr uint64_t RECORDS_PER_PAGE = PAGE_BYTES / RECORD_BYTES;
+ 
+diff --git a/src/fixed_record_layout_map.cpp b/src/fixed_record_layout_map.cpp
+index 0b71055..4bbe11c 100644
+--- a/src/fixed_record_layout_map.cpp
++++ b/src/fixed_record_layout_map.cpp
+@@ -235,7 +235,7 @@ void FixedRecordLayoutMap::validate_index_geometry(uint64_t node_count, uint64_t
+         page_bytes != PAGE_BYTES)
+     {
+         throw std::invalid_argument(
+-            "FixedRecordLayoutMap: mapping requires 256-byte records and 16 records per 4096-byte page");
++            "FixedRecordLayoutMap: DEEP mapping requires 512-byte records and 8 records per 4096-byte page");
+     }
+ }
+ 

@@ -1,0 +1,8 @@
+# Original measured binaries are preserved locally, not published.
+/variants/*/bin/
+**/build-reproduce/
+**/__pycache__/
+*.qcow2
+*.vmdk
+perf.data
+AnyBuildLogs/
