@@ -1,5 +1,21 @@
 # CMM-H 특성 분석 및 CMM-H 특화 DiskANN
 
+## Page search 브랜치
+
+이 브랜치는 [page_search/](page_search/README.md)에 독립 빌드 가능한 CMM-H page search를 포함한다.
+원본 Starling의 페이지 선택·σ 확장·계산/I/O 파이프라인 순서를 유지하며, CMM-H에서는 직접 byte load를 사용한다.
+W=4는 **메인 스레드 1개 + helper 3개**로 읽고, 파이프라인 계산 helper는 추가하지 않는다.
+소스, 원본 SSD 참조 구현, 테스트, [호스트 검증 기록](page_search/docs/VALIDATION.md)을 포함한다.
+
+```bash
+git clone --branch page-search --single-branch git@github.com:ohdh95/cmm_h_ANNS.git
+cd cmm_h_ANNS
+cmake -S page_search -B build/page_search -DCMAKE_BUILD_TYPE=Release
+cmake --build build/page_search -j4
+ctest --test-dir build/page_search --output-on-failure
+```
+
+
 이 디렉터리는 Cylon을 이용해 CXL-SSD/CMM-H의 특성을 분석하고, Starling과 MARGO의 아이디어를 참고한 page-aware DiskANN 레이아웃을 설계·평가하기 위한 졸업작품 작업공간이다.
 
 ## 1. 연구 목표

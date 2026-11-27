@@ -1,0 +1,10 @@
+build/
+debug/
+release/
+compile_commands.json
+*.log
+*.tmp
+
+__pycache__/
+*.pyc
+build-*/

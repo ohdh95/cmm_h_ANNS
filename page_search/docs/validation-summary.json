@@ -1,0 +1,18 @@
+{
+  "status": "PASS",
+  "scope": "Host RAM correctness; no CMM-H latency claim",
+  "run_id": "direct-main-beam-20261127-a1",
+  "date_kst": "2026-11-27",
+  "exact_search_comparisons": 8820,
+  "reader_contract": "PASS",
+  "reader_asan_ubsan": "PASS",
+  "actual_overlap_rounds": 7,
+  "parallel_beam": "main reader 1 plus W-1 helpers",
+  "w4_helpers": 3,
+  "query_page_copy_bytes": 0,
+  "pipeline_compute_workers": 0,
+  "cli_multithread_exact": true,
+  "actual_search_loop_overlap": true,
+  "actual_cmmh_device_measured": false,
+  "small_fixture_random_seed": 20261127
+}
