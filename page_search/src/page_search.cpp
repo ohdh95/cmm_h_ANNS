@@ -5,34 +5,41 @@
 #include "percentile_stats.h"
 #include "pq_flash_index.h"
 #include "timer.h"
+#include "search_instrumentation.h"
 
 namespace diskann {
   template<typename T>
   void PQFlashIndex<T>::load_partition_data(const std::string &index_prefix,
       const _u64 nnodes_per_sector, const _u64 num_points) {
-    std::string partition_file = index_prefix + "_partition.bin";
-    std::ifstream part(partition_file);
-    _u64          C, partition_nums, nd;
-    part.read((char *) &C, sizeof(_u64));
-    part.read((char *) &partition_nums, sizeof(_u64));
-    part.read((char *) &nd, sizeof(_u64));
-    if (nnodes_per_sector && num_points &&
-        (C != nnodes_per_sector || nd != num_points)) {
-      diskann::cerr << "partition information not correct." << std::endl;
-      exit(-1);
+    std::ifstream part(index_prefix + "_partition.bin", std::ios::binary);
+    part.exceptions(std::ios::badbit | std::ios::failbit);
+    uint64_t C = 0, pages = 0, nd = 0;
+    part.read(reinterpret_cast<char *>(&C), sizeof(C));
+    part.read(reinterpret_cast<char *>(&pages), sizeof(pages));
+    part.read(reinterpret_cast<char *>(&nd), sizeof(nd));
+    if (!C || !nd || !pages || pages > nd || nd > UINT32_MAX ||
+        (nnodes_per_sector && C != nnodes_per_sector) || (num_points && nd != num_points))
+      throw std::runtime_error("invalid partition metadata");
+    gp_layout_.resize(pages);
+    uint64_t members = 0;
+    for (auto &page : gp_layout_) {
+      uint32_t size = 0; part.read(reinterpret_cast<char *>(&size), sizeof(size));
+      if (!size || size > C || (max_node_len && size * max_node_len > SECTOR_LEN))
+        throw std::runtime_error("invalid partition page size");
+      page.resize(size); part.read(reinterpret_cast<char *>(page.data()), size * sizeof(unsigned));
+      members += size;
     }
-    diskann::cout << "Partition meta: C: " << C << " partition_nums: " << partition_nums
-              << " nd: " << nd << std::endl;
-    this->gp_layout_.resize(partition_nums);
-    for (unsigned i = 0; i < partition_nums; i++) {
-      unsigned s;
-      part.read((char *) &s, sizeof(unsigned));
-      this->gp_layout_[i].resize(s);
-      part.read((char *) gp_layout_[i].data(), sizeof(unsigned) * s);
+    if (members != nd) throw std::runtime_error("partition member count mismatch");
+    id2page_.resize(nd); part.read(reinterpret_cast<char *>(id2page_.data()), nd * sizeof(unsigned));
+    // Temporary validation bitmap: one bit/node; released before queries.
+    std::vector<bool> seen(nd, false);
+    for (uint64_t pid = 0; pid < pages; ++pid) for (unsigned id : gp_layout_[pid]) {
+      if (id >= nd || seen[id] || id2page_[id] != pid)
+        throw std::runtime_error("partition node IDs/forward map are inconsistent");
+      seen[id] = true;
     }
-    this->id2page_.resize(nd);
-    part.read((char *) id2page_.data(), sizeof(unsigned) * nd);
-    diskann::cout << "Load partition data done." << std::endl;
+    diskann::cout << "Partition loaded: pages=" << pages << " nodes=" << nd
+                  << " mapping_allocated_bytes=" << layout_mapping_bytes() << std::endl;
   }
 
   template<typename T>
@@ -40,6 +47,7 @@ namespace diskann {
       const T *query1, const _u64 k_search, const _u32 mem_L, const _u64 l_search, _u64 *indices,
       float *distances, const _u64 beam_width, const _u32 io_limit,
       const bool use_reorder_data, const float use_ratio, QueryStats *stats) {
+    QueryMeasurement measurement(stats);
     ThreadData<T> data = this->thread_data.pop();
     while (data.scratch.sector_scratch == nullptr) {
       this->thread_data.wait_for_push_notify();
@@ -77,6 +85,7 @@ namespace diskann {
     }
 
     IOContext &ctx = data.ctx;
+    reader->set_query_stats(ctx, stats);
     const bool direct_memory = reader->supports_direct_loads();
     std::vector<unsigned> filtered_neighbors(MAX_GRAPH_DEGREE);
     auto       query_scratch = &(data.scratch);
@@ -112,6 +121,7 @@ namespace diskann {
     float                       best_dist = (std::numeric_limits<float>::max)();
     std::vector<SimpleNeighbor> medoid_dists;
     for (_u64 cur_m = 0; cur_m < num_medoids; cur_m++) {
+      if (stats) ++stats->centroid_distance_count;
       float cur_expanded_dist = dist_cmp_float->compare(
           query_float, centroid_data + aligned_dim * cur_m,
           (unsigned) aligned_dim);
@@ -122,9 +132,10 @@ namespace diskann {
     }
 
     // lambda to batch compute query<-> node distances in PQ space
-    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists](const unsigned *ids,
+    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists, stats](const unsigned *ids,
                                                             const _u64 n_ids,
                                                             float *dists_out) {
+      if (stats) stats->pq_distance_count += n_ids;
       pq_flash_index_utils::aggregate_coords(ids, n_ids, this->data, this->n_chunks,
                          pq_coord_scratch);
       pq_flash_index_utils::pq_dist_lookup(pq_coord_scratch, n_ids, this->n_chunks, pq_dists,
@@ -143,6 +154,7 @@ namespace diskann {
       }
       float cur_expanded_dist = dist_cmp->compare(query, node_fp_coords,
                                             (unsigned) aligned_dim);
+      if (stats) ++stats->exact_distance_count;
       full_retset.push_back(Neighbor(id, cur_expanded_dist, true));
       return cur_expanded_dist;
     };
@@ -227,6 +239,7 @@ namespace diskann {
     int n_ops = 0;
 
     while (k < cur_list_size && num_ios < io_limit) {
+      if (stats) ++stats->beam_id;
       unsigned nk = cur_list_size;
       // clear iteration state
       frontier.clear();
@@ -261,12 +274,20 @@ namespace diskann {
         marker++;
       }
 
+      auto finish_beam = [&] {
+        SearchPhase phase(stats, &QueryStats::wait_us, "wait_start", "wait_end");
+        if (direct_memory) reader->wait_beam(ctx, n_ops);
+        else reader->get_events(ctx, n_ops);
+      };
+
       // read nhoods of frontier ids
       if (!frontier.empty()) {
+        if (stats) { ++stats->beam_count; stats->logical_page_requests += frontier.size(); }
         if (stats != nullptr)
           stats->n_hops++;
         for (_u64 i = 0; i < frontier.size(); i++) {
           auto                    id = frontier[i];
+          search_event(stats, "frontier_select", id2page_[id], id);
           std::pair<_u32, char *> fnhood;
           fnhood.first = id;
           fnhood.second = sector_scratch + sector_scratch_idx * SECTOR_LEN;
@@ -286,17 +307,23 @@ namespace diskann {
         }
         // CMM-H: start W-1 helpers, then load the first page on this thread.
         // SSD: submit asynchronous block reads into the original page buffers.
-        n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
-                              : reader->submit_reqs(frontier_read_reqs, ctx);
+        {
+          SearchPhase phase(stats, &QueryStats::prepare_or_submit_us, "submit_start", "submit_end");
+          n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
+                                : reader->submit_reqs(frontier_read_reqs, ctx);
+        }
         if (this->count_visited_nodes) {
 #pragma omp critical
           {
-            auto &cnt = this->node_visit_counter[retset[marker].id].second;
-            ++cnt;
+            for (auto id : frontier) ++this->node_visit_counter[id].second;
           }
         }
       }
 
+      if (!frontier.empty() && !page_pipeline_) finish_beam();
+
+      {
+      SearchPhase phase(stats, &QueryStats::previous_page_us, "previous_start", "previous_end");
       // compute remaining nodes in the pages that are fetched in the previous round
       for (size_t i = 0; i < last_io_ids.size(); ++i) {
         const unsigned last_io_id = last_io_ids[i];
@@ -325,11 +352,17 @@ namespace diskann {
 
         // compute PQ distances for neighbours of the vectors in the page
         for (unsigned j = 0; j < vis_size; ++j) {
+          if (stats) ++stats->extra_expand_count;
+          search_event(stats, "extra_expand", pid,
+                       gp_layout_[pid][(vis_cand[j].second - sector_buf) / max_node_len]);
           compute_and_push_nbrs(vis_cand[j].second, nk);
         }
       }
       last_io_ids.clear();
+      }
 
+      {
+      SearchPhase phase(stats, &QueryStats::cached_node_us, "cached_start", "cached_end");
       // process cached nhoods
       for (auto &cached_nhood : cached_nhoods) {
         auto id = cached_nhood.first;
@@ -341,16 +374,17 @@ namespace diskann {
         memcpy(node_buf, node_fp_coords_copy, disk_bytes_per_point);
         memcpy((node_buf + disk_bytes_per_point), &nnr, sizeof(unsigned));
         memcpy((node_buf + disk_bytes_per_point + sizeof(unsigned)), cnhood, sizeof(unsigned)*nnr);
+        if (stats) ++stats->cached_expand_count;
+        search_event(stats, "cached_expand", id2page_[id], id);
         compute_extact_dists_and_push(node_buf, id);
         compute_and_push_nbrs(node_buf, nk);
       }
 
-      // get last submitted io results, blocking
-      if (!frontier.empty()) {
-        if (direct_memory) reader->wait_beam(ctx, n_ops);
-        else reader->get_events(ctx, n_ops);
-      }
+      } // cached-node phase
+      if (!frontier.empty() && page_pipeline_) finish_beam();
 
+      {
+      SearchPhase phase(stats, &QueryStats::seed_expand_us, "seed_start", "seed_end");
       // compute only the desired vectors in the pages - one for each page
       // postpone remaining vectors to the next round
       for (auto &frontier_nhood : frontier_nhoods) {
@@ -367,12 +401,15 @@ namespace diskann {
           unsigned id = gp_layout_[pid][j];
           if (id == frontier_nhood.first) {
             const char *node_buf = sector_buf + j * max_node_len;
+            if (stats) ++stats->seed_expand_count;
+            search_event(stats, "seed_expand", pid, id);
             compute_extact_dists_and_push(node_buf, id);
             compute_and_push_nbrs(node_buf, nk);
           }
         }
       }
 
+      } // current seed phase
       // update best inserted position
       if (nk <= k)
         k = nk;  // k is the best position in retset updated in this round.
@@ -412,6 +449,7 @@ namespace diskann {
       exit(1);
     }
 
+    reader->set_query_stats(ctx, nullptr);
     this->thread_data.push(data);
     this->thread_data.push_notify_all();
 
@@ -425,6 +463,7 @@ namespace diskann {
       const _u64 k_search, const _u32 mem_L, const _u64 l_search, _u64 *indices,
       float *distances, const _u64 beam_width, const _u32 io_limit,
       const bool use_reorder_data, const float use_ratio, QueryStats *stats, PageSearchPersistData<T>* persist_data) {
+    QueryMeasurement measurement(stats);
 
     if (persist_data == nullptr) {
       std::cerr << "this function needs persistent data" << std::endl;
@@ -442,6 +481,7 @@ namespace diskann {
     _mm_prefetch((char *) data_buf, _MM_HINT_T1);
     const T *query = data.scratch.aligned_query_T;
     IOContext &ctx = data.ctx;
+    reader->set_query_stats(ctx, stats);
     const bool direct_memory = reader->supports_direct_loads();
     std::vector<unsigned> filtered_neighbors(MAX_GRAPH_DEGREE);
 
@@ -457,9 +497,10 @@ namespace diskann {
                          -1, __FUNCSIG__, __FILE__, __LINE__);
 
     // lambda to batch compute query<-> node distances in PQ space
-    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists](const unsigned *ids,
+    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists, stats](const unsigned *ids,
                                                             const _u64 n_ids,
                                                             float *dists_out) {
+      if (stats) stats->pq_distance_count += n_ids;
       pq_flash_index_utils::aggregate_coords(ids, n_ids, this->data, this->n_chunks,
                          pq_coord_scratch);
       pq_flash_index_utils::pq_dist_lookup(pq_coord_scratch, n_ids, this->n_chunks, pq_dists,
@@ -478,6 +519,7 @@ namespace diskann {
       }
       float cur_expanded_dist = dist_cmp->compare(query, node_fp_coords,
                                             (unsigned) aligned_dim);
+      if (stats) ++stats->exact_distance_count;
       full_retset.push_back(Neighbor(id, cur_expanded_dist, true));
       return cur_expanded_dist;
     };
@@ -542,6 +584,7 @@ namespace diskann {
     int n_ops = 0;
 
     while (k < cur_list_size && num_ios < io_limit) {
+      if (stats) ++stats->beam_id;
       unsigned nk = cur_list_size;
       // clear iteration state
       frontier.clear();
@@ -576,12 +619,20 @@ namespace diskann {
         marker++;
       }
 
+      auto finish_beam = [&] {
+        SearchPhase phase(stats, &QueryStats::wait_us, "wait_start", "wait_end");
+        if (direct_memory) reader->wait_beam(ctx, n_ops);
+        else reader->get_events(ctx, n_ops);
+      };
+
       // read nhoods of frontier ids
       if (!frontier.empty()) {
+        if (stats) { ++stats->beam_count; stats->logical_page_requests += frontier.size(); }
         if (stats != nullptr)
           stats->n_hops++;
         for (_u64 i = 0; i < frontier.size(); i++) {
           auto                    id = frontier[i];
+          search_event(stats, "frontier_select", id2page_[id], id);
           std::pair<_u32, char *> fnhood;
           fnhood.first = id;
           fnhood.second = sector_scratch + sector_scratch_idx * SECTOR_LEN;
@@ -601,17 +652,23 @@ namespace diskann {
         }
         // CMM-H: start W-1 helpers, then load the first page on this thread.
         // SSD: submit asynchronous block reads into the original page buffers.
-        n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
-                              : reader->submit_reqs(frontier_read_reqs, ctx);
+        {
+          SearchPhase phase(stats, &QueryStats::prepare_or_submit_us, "submit_start", "submit_end");
+          n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
+                                : reader->submit_reqs(frontier_read_reqs, ctx);
+        }
         if (this->count_visited_nodes) {
 #pragma omp critical
           {
-            auto &cnt = this->node_visit_counter[retset[marker].id].second;
-            ++cnt;
+            for (auto id : frontier) ++this->node_visit_counter[id].second;
           }
         }
       }
 
+      if (!frontier.empty() && !page_pipeline_) finish_beam();
+
+      {
+      SearchPhase phase(stats, &QueryStats::previous_page_us, "previous_start", "previous_end");
       // compute remaining nodes in the pages that are fetched in the previous round
       for (size_t i = 0; i < last_io_ids.size(); ++i) {
         const unsigned last_io_id = last_io_ids[i];
@@ -640,11 +697,17 @@ namespace diskann {
 
         // compute PQ distances for neighbours of the vectors in the page
         for (unsigned j = 0; j < vis_size; ++j) {
+          if (stats) ++stats->extra_expand_count;
+          search_event(stats, "extra_expand", pid,
+                       gp_layout_[pid][(vis_cand[j].second - sector_buf) / max_node_len]);
           compute_and_push_nbrs(vis_cand[j].second, nk);
         }
       }
       last_io_ids.clear();
+      }
 
+      {
+      SearchPhase phase(stats, &QueryStats::cached_node_us, "cached_start", "cached_end");
       // process cached nhoods
       for (auto &cached_nhood : cached_nhoods) {
         auto id = cached_nhood.first;
@@ -656,16 +719,17 @@ namespace diskann {
         memcpy(node_buf, node_fp_coords_copy, disk_bytes_per_point);
         memcpy((node_buf + disk_bytes_per_point), &nnr, sizeof(unsigned));
         memcpy((node_buf + disk_bytes_per_point + sizeof(unsigned)), cnhood, sizeof(unsigned)*nnr);
+        if (stats) ++stats->cached_expand_count;
+        search_event(stats, "cached_expand", id2page_[id], id);
         compute_extact_dists_and_push(node_buf, id);
         compute_and_push_nbrs(node_buf, nk);
       }
 
-      // get last submitted io results, blocking
-      if (!frontier.empty()) {
-        if (direct_memory) reader->wait_beam(ctx, n_ops);
-        else reader->get_events(ctx, n_ops);
-      }
+      } // cached-node phase
+      if (!frontier.empty() && page_pipeline_) finish_beam();
 
+      {
+      SearchPhase phase(stats, &QueryStats::seed_expand_us, "seed_start", "seed_end");
       // compute only the desired vectors in the pages - one for each page
       // postpone remaining vectors to the next round
       for (auto &frontier_nhood : frontier_nhoods) {
@@ -682,12 +746,15 @@ namespace diskann {
           unsigned id = gp_layout_[pid][j];
           if (id == frontier_nhood.first) {
             const char *node_buf = sector_buf + j * max_node_len;
+            if (stats) ++stats->seed_expand_count;
+            search_event(stats, "seed_expand", pid, id);
             compute_extact_dists_and_push(node_buf, id);
             compute_and_push_nbrs(node_buf, nk);
           }
         }
       }
 
+      } // current seed phase
       // update best inserted position
       if (nk <= k)
         k = nk;  // k is the best position in retset updated in this round.
@@ -728,6 +795,7 @@ namespace diskann {
       exit(1);
     }
 
+    reader->set_query_stats(ctx, nullptr);
     persist_data->cur_list_size = cur_list_size;
   }
   template<typename T>
@@ -735,6 +803,7 @@ namespace diskann {
       const T *query1, const _u64 k_search, const _u32 mem_L, const _u64 l_search, _u64 *indices,
       float *distances, const _u64 beam_width, const _u32 io_limit,
       const bool use_reorder_data, const float use_ratio, QueryStats *stats) {
+    QueryMeasurement measurement(stats);
     ThreadData<T> data = this->thread_data.pop();
     while (data.scratch.sector_scratch == nullptr) {
       this->thread_data.wait_for_push_notify();
@@ -776,6 +845,7 @@ namespace diskann {
       exit(-1);
     }
     IOContext &ctx = data.ctx;
+    reader->set_query_stats(ctx, stats);
     const bool direct_memory = reader->supports_direct_loads();
     std::vector<unsigned> filtered_neighbors(MAX_GRAPH_DEGREE);
     auto       query_scratch = &(data.scratch);
@@ -811,6 +881,7 @@ namespace diskann {
     float                       best_dist = (std::numeric_limits<float>::max)();
     std::vector<SimpleNeighbor> medoid_dists;
     for (_u64 cur_m = 0; cur_m < num_medoids; cur_m++) {
+      if (stats) ++stats->centroid_distance_count;
       float cur_expanded_dist = dist_cmp_float->compare(
           query_float, centroid_data + aligned_dim * cur_m,
           (unsigned) aligned_dim);
@@ -821,9 +892,10 @@ namespace diskann {
     }
 
     // lambda to batch compute query<-> node distances in PQ space
-    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists](const unsigned *ids,
+    auto compute_pq_dists = [this, pq_coord_scratch, pq_dists, stats](const unsigned *ids,
                                                             const _u64 n_ids,
                                                             float *dists_out) {
+      if (stats) stats->pq_distance_count += n_ids;
       pq_flash_index_utils::aggregate_coords(ids, n_ids, this->data, this->n_chunks,
                          pq_coord_scratch);
       pq_flash_index_utils::pq_dist_lookup(pq_coord_scratch, n_ids, this->n_chunks, pq_dists,
@@ -846,6 +918,7 @@ namespace diskann {
       }
       float cur_expanded_dist = dist_cmp_float->compare(query, node_fp_coords_copy,
                                             (unsigned) aligned_dim);
+      if (stats) ++stats->exact_distance_count;
       full_retset.push_back(Neighbor(id, cur_expanded_dist, true));
       return cur_expanded_dist;
     };
@@ -930,6 +1003,7 @@ namespace diskann {
     int n_ops = 0;
 
     while (k < cur_list_size && num_ios < io_limit) {
+      if (stats) ++stats->beam_id;
       unsigned nk = cur_list_size;
       // clear iteration state
       frontier.clear();
@@ -964,12 +1038,20 @@ namespace diskann {
         marker++;
       }
 
+      auto finish_beam = [&] {
+        SearchPhase phase(stats, &QueryStats::wait_us, "wait_start", "wait_end");
+        if (direct_memory) reader->wait_beam(ctx, n_ops);
+        else reader->get_events(ctx, n_ops);
+      };
+
       // read nhoods of frontier ids
       if (!frontier.empty()) {
+        if (stats) { ++stats->beam_count; stats->logical_page_requests += frontier.size(); }
         if (stats != nullptr)
           stats->n_hops++;
         for (_u64 i = 0; i < frontier.size(); i++) {
           auto                    id = frontier[i];
+          search_event(stats, "frontier_select", id2page_[id], id);
           std::pair<_u32, char *> fnhood;
           fnhood.first = id;
           fnhood.second = sector_scratch + sector_scratch_idx * SECTOR_LEN;
@@ -989,17 +1071,23 @@ namespace diskann {
         }
         // CMM-H: start W-1 helpers, then load the first page on this thread.
         // SSD: submit asynchronous block reads into the original page buffers.
-        n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
-                              : reader->submit_reqs(frontier_read_reqs, ctx);
+        {
+          SearchPhase phase(stats, &QueryStats::prepare_or_submit_us, "submit_start", "submit_end");
+          n_ops = direct_memory ? reader->prepare_beam(beam_pages, ctx)
+                                : reader->submit_reqs(frontier_read_reqs, ctx);
+        }
         if (this->count_visited_nodes) {
 #pragma omp critical
           {
-            auto &cnt = this->node_visit_counter[retset[marker].id].second;
-            ++cnt;
+            for (auto id : frontier) ++this->node_visit_counter[id].second;
           }
         }
       }
 
+      if (!frontier.empty() && !page_pipeline_) finish_beam();
+
+      {
+      SearchPhase phase(stats, &QueryStats::previous_page_us, "previous_start", "previous_end");
       // compute remaining nodes in the pages that are fetched in the previous round
       for (size_t i = 0; i < last_io_ids.size(); ++i) {
         const unsigned last_io_id = last_io_ids[i];
@@ -1028,11 +1116,17 @@ namespace diskann {
 
         // compute PQ distances for neighbours of the vectors in the page
         for (unsigned j = 0; j < vis_size; ++j) {
+          if (stats) ++stats->extra_expand_count;
+          search_event(stats, "extra_expand", pid,
+                       gp_layout_[pid][(vis_cand[j].second - sector_buf) / max_node_len]);
           compute_and_push_nbrs(vis_cand[j].second, nk);
         }
       }
       last_io_ids.clear();
+      }
 
+      {
+      SearchPhase phase(stats, &QueryStats::cached_node_us, "cached_start", "cached_end");
       // process cached nhoods
       for (auto &cached_nhood : cached_nhoods) {
         auto id = cached_nhood.first;
@@ -1044,16 +1138,17 @@ namespace diskann {
         memcpy(node_buf, node_fp_coords_copy, disk_bytes_per_point);
         memcpy((node_buf + disk_bytes_per_point), &nnr, sizeof(unsigned));
         memcpy((node_buf + disk_bytes_per_point + sizeof(unsigned)), cnhood, sizeof(unsigned)*nnr);
+        if (stats) ++stats->cached_expand_count;
+        search_event(stats, "cached_expand", id2page_[id], id);
         compute_extact_dists_and_push(node_buf, id);
         compute_and_push_nbrs(node_buf, nk);
       }
 
-      // get last submitted io results, blocking
-      if (!frontier.empty()) {
-        if (direct_memory) reader->wait_beam(ctx, n_ops);
-        else reader->get_events(ctx, n_ops);
-      }
+      } // cached-node phase
+      if (!frontier.empty() && page_pipeline_) finish_beam();
 
+      {
+      SearchPhase phase(stats, &QueryStats::seed_expand_us, "seed_start", "seed_end");
       // compute only the desired vectors in the pages - one for each page
       // postpone remaining vectors to the next round
       for (auto &frontier_nhood : frontier_nhoods) {
@@ -1070,12 +1165,15 @@ namespace diskann {
           unsigned id = gp_layout_[pid][j];
           if (id == frontier_nhood.first) {
             const char *node_buf = sector_buf + j * max_node_len;
+            if (stats) ++stats->seed_expand_count;
+            search_event(stats, "seed_expand", pid, id);
             compute_extact_dists_and_push(node_buf, id);
             compute_and_push_nbrs(node_buf, nk);
           }
         }
       }
 
+      } // current seed phase
       // update best inserted position
       if (nk <= k)
         k = nk;  // k is the best position in retset updated in this round.
@@ -1115,6 +1213,7 @@ namespace diskann {
       exit(1);
     }
 
+    reader->set_query_stats(ctx, nullptr);
     this->thread_data.push(data);
     this->thread_data.push_notify_all();
 

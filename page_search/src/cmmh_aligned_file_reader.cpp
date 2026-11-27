@@ -1,4 +1,5 @@
 #include "cmmh_aligned_file_reader.h"
+#include "search_instrumentation.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,7 @@ CmmhAlignedFileReader::CmmhAlignedFileReader(
   if (!copy_) copy_ = [](void *dst, const void *src, size_t len) { std::memcpy(dst, src, len); };
   if (!touch_) touch_ = [](const volatile uint8_t *address) { return *address; };
   threads_.reserve(helpers);
+  helper_affinities_.resize(helpers);
   try {
     for (size_t i = 0; i < helpers; ++i)
       threads_.emplace_back(&CmmhAlignedFileReader::worker, this, i,
@@ -131,6 +133,10 @@ const char *CmmhAlignedFileReader::memory_address(uint64_t offset, uint64_t byte
   return backing_->data() + offset;
 }
 
+void CmmhAlignedFileReader::set_query_stats(IOContext &id, diskann::QueryStats *stats) {
+  context(id)->stats = stats;
+}
+
 int CmmhAlignedFileReader::prepare_beam(const std::vector<MemoryPage> &pages, IOContext &id) {
   auto ctx = context(id);
   if (ctx->batch) throw std::logic_error("CMM-H: previous beam is still pending");
@@ -138,13 +144,15 @@ int CmmhAlignedFileReader::prepare_beam(const std::vector<MemoryPage> &pages, IO
   if (!threads_.empty() && pages.size() > threads_.size() + 1)
     throw std::invalid_argument("CMM-H: a parallel beam needs one caller plus W-1 helpers");
   for (const auto &page : pages) {
-    if ((page.offset % 4096) || !page.bytes || page.bytes > 4096)
+    if ((page.offset % 4096) || !page.bytes || page.bytes > 4096 || page.begin > 4096 - page.bytes)
       throw std::invalid_argument("CMM-H: invalid page-contained record span");
-    memory_address(page.offset, page.bytes);
+    memory_address(page.offset, page.begin + page.bytes);
   }
   auto batch = std::make_shared<Batch>();
   batch->pages = pages;
   batch->direct = true;
+  batch->stats = ctx->stats;
+  batch->beam_id = ctx->stats ? ctx->stats->beam_id : 0;
   return dispatch(batch, ctx, pages.size());
 }
 
@@ -185,6 +193,7 @@ void CmmhAlignedFileReader::wait_beam(IOContext &id, int count) {
     throw std::logic_error("CMM-H: beam completion count mismatch");
   auto batch = ctx->batch;
   try { join(batch); } catch (...) { ctx->batch.reset(); throw; }
+  if (batch->stats) batch->stats->helper_cpu_us += batch->helper_cpu_us;
   ctx->batch.reset();
 }
 
@@ -202,17 +211,22 @@ void CmmhAlignedFileReader::read(std::vector<AlignedRead> &requests, IOContext &
   if (!async) get_events(id, count);
 }
 
-void CmmhAlignedFileReader::execute(const Task &task) noexcept {
+void CmmhAlignedFileReader::execute(const Task &task, bool helper) noexcept {
   std::exception_ptr error;
+  const uint64_t cpu_start = helper && task.batch->stats ? diskann::thread_cpu_ns() : 0;
   try {
     if (task.batch->direct) {
       const auto &page = task.batch->pages[task.index];
       const auto *address = reinterpret_cast<const volatile uint8_t *>(backing_->data() + page.offset);
+      auto trace = task.batch->stats ? task.batch->stats->trace : nullptr;
+      if (trace) trace->emit(task.batch->beam_id, helper ? "helper_read_start" : "main_read_start", page.offset / 4096 - 1);
       // One actual byte load per cache line containing valid page records.
       // Both the caller and beam helpers use the same direct-load operation.
-      for (uint64_t line = 0; line < page.bytes; line += 64) (void)touch_(address + line);
+      const uint64_t first = page.begin & ~uint64_t(63);
+      for (uint64_t line = first; line < page.begin + page.bytes; line += 64) (void)touch_(address + line);
       asm volatile("lfence" ::: "memory");
-      touched_lines_.fetch_add((page.bytes + 63) / 64, std::memory_order_relaxed);
+      if (trace) trace->emit(task.batch->beam_id, helper ? "helper_read_end" : "main_read_end", page.offset / 4096 - 1);
+      touched_lines_.fetch_add((page.begin + page.bytes - first + 63) / 64, std::memory_order_relaxed);
     } else {
       // Compatibility for initialization and explicitly cached nodes only.
       const auto &req = task.batch->requests[task.index];
@@ -221,6 +235,7 @@ void CmmhAlignedFileReader::execute(const Task &task) noexcept {
     }
   } catch (...) { error = std::current_exception(); }
   std::lock_guard<std::mutex> lock(task.batch->mutex);
+  if (cpu_start) task.batch->helper_cpu_us += (diskann::thread_cpu_ns() - cpu_start) / 1000.0;
   if (error && !task.batch->error) task.batch->error = error;
   --task.batch->remaining;
   if (!task.batch->remaining) task.batch->done.notify_all();
@@ -236,6 +251,7 @@ void CmmhAlignedFileReader::worker(size_t id, int cpu) noexcept {
       const int code = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
       if (code) throw std::system_error(code, std::generic_category(), "CMM-H beam affinity");
     }
+    helper_affinities_[id] = diskann::current_cpu_affinity();
   } catch (...) { error = std::current_exception(); }
   std::unique_lock<std::mutex> lock(mutex_);
   if (error && !startup_error_) startup_error_ = error;
@@ -250,6 +266,6 @@ void CmmhAlignedFileReader::worker(size_t id, int cpu) noexcept {
     const auto found = next_task();
     if (found == tasks_.end() && stopping_) return;
     const Task task = *found; tasks_.erase(found);
-    lock.unlock(); execute(task); lock.lock();
+    lock.unlock(); execute(task, true); lock.lock();
   }
 }

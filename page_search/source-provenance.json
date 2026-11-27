@@ -3,12 +3,15 @@
   "search_sha256": "a91332b63e4b1dbccd14c48d94fe9368f47c0745b39d5d1cb4d50fecb61e8ba8",
   "backing_source": "Derived from the local DiskANN-ispass07-page-sigma03 CMM-H backing implementation; sources included in src/ and include/",
   "scope": "Original Starling page-search ordering and pipeline with direct CMM-H loads; main reader plus W-1 beam helpers; no compute helpers",
-  "implementation": "direct CMM-H cache-line byte loads; caller reads first beam page, W-1 helpers read one page each; immutable backing, no page-copy query path",
+  "implementation": "Common Page Search pipeline ON/OFF, partition-aware Beam Search, direct CMM-H main+W-1 reader model, per-query metrics and optional application trace",
   "branch": "page-search",
   "reference_source": "tests/reference_page_search.cpp",
   "repository": "https://github.com/ohdh95/cmm_h_ANNS",
   "development_history": {
     "buffered_predecessor_commit_in_local_standalone_repository": "8a1a080",
     "current_validation_run_id": "direct-main-beam-20261127-a1"
-  }
+  },
+  "reference_core_source": "tests/reference_pq_flash_index.cpp",
+  "reference_core_sha256": "c39390ce05e3fd3466869bec63d723b012ec3049b9c8408b3074917fb7985946",
+  "pipeline_baseline_commit": "e08e6ff950cfd0cad2c0da1507de016708b82340"
 }

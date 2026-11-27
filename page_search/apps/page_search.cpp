@@ -35,6 +35,10 @@
 #endif
 #endif
 
+#include "search_instrumentation.h"
+#include "search_output.h"
+#include <pthread.h>
+
 namespace po = boost::program_options;
 
 struct BackendOptions {
@@ -42,7 +46,10 @@ struct BackendOptions {
   int numa_node = -1, first_cpu = -1;
   int helpers = -1; // Auto: W-1 helpers; the query thread loads the first page.
   uint64_t allocation_bytes = 0;
-  bool wait_for_go = false;
+  bool wait_for_go = false, measurement_wait = false;
+  int page_pipeline = 1, search_first_cpu = -1;
+  bool pipeline_explicit = false, trace = false, partition_layout = false;
+  std::string layout = "auto";
 };
 
 void print_stats(std::string category, std::vector<float> percentiles,
@@ -88,7 +95,7 @@ int search_disk_index(
 
   std::string warmup_query_file = index_path_prefix + "_sample_data.bin";
   std::string partition_file = index_path_prefix + "_partition.bin";
-  if (use_page_search && !file_exists(partition_file)) {
+  if ((use_page_search || backend.partition_layout) && !file_exists(partition_file)) {
     diskann::cerr << "Partition file not found: " << partition_file
                   << std::endl;
     diskann::cerr << "Page search requires a graph-partitioned index."
@@ -148,6 +155,8 @@ int search_disk_index(
   std::unique_ptr<diskann::PQFlashIndex<T>> _pFlashIndex(
       new diskann::PQFlashIndex<T>(reader, use_page_search, metric, use_sq));
 
+  _pFlashIndex->set_page_pipeline(backend.page_pipeline != 0);
+  _pFlashIndex->set_partition_layout(backend.partition_layout);
   int res = _pFlashIndex->load(num_threads, index_path_prefix.c_str(), disk_file_path);
 
   if (res != 0) {
@@ -172,7 +181,7 @@ int search_disk_index(
       exit(-1);
     }
     _pFlashIndex->generate_cache_list_from_sample_queries(
-        warmup_query_file, 15, 6, num_nodes_to_cache, num_threads, node_list, use_page_search, mem_L);
+        warmup_query_file, 15, beamwidth, num_nodes_to_cache, num_threads, node_list, use_page_search, mem_L);
     _pFlashIndex->load_cache_list(node_list);
   }
   
@@ -182,6 +191,20 @@ int search_disk_index(
   size_t cache_mem = getCurrentRSS();
 
   omp_set_num_threads(num_threads);
+  omp_set_dynamic(0);
+  // Pin the query team before the per-L controller gate, so its placement can
+  // be inspected before GO. Reader helpers have already been created/pinned.
+  std::atomic<int> affinity_error{0};
+#pragma omp parallel num_threads(num_threads)
+  {
+    if (backend.search_first_cpu >= 0) {
+      cpu_set_t mask; CPU_ZERO(&mask);
+      CPU_SET(backend.search_first_cpu + omp_get_thread_num(), &mask);
+      const int error = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+      if (error) affinity_error.store(error);
+    }
+  }
+  if (affinity_error.load()) throw std::runtime_error("cannot pin search team: " + std::to_string(affinity_error.load()));
 
   diskann::cout.setf(std::ios_base::fixed, std::ios_base::floatfield);
   diskann::cout.precision(2);
@@ -190,7 +213,7 @@ int search_disk_index(
   diskann::cout << std::setw(6) << "L" << std::setw(12) << "Beamwidth"
                 << std::setw(16) << "QPS" << std::setw(16) << "Mean Latency"
                 << std::setw(16) << "99.9 Latency" << std::setw(16)
-                << "Mean IOs" << std::setw(16) << "CPU (s)"
+                << "Mean IOs" << std::setw(16) << "CPU (us)"
                 << std::setw(20) << "B4 Load In-Mem"
                 << std::setw(20) << "After Load Cache"
                 << std::setw(15) << "Peak Mem(MB)";
@@ -218,8 +241,8 @@ int search_disk_index(
     }
 
     optimized_beamwidth = beamwidth;
-    if (backend.wait_for_go) {
-      std::cout << "CMMH_READY L=" << L << std::endl;
+    if (backend.wait_for_go || backend.measurement_wait) {
+      std::cout << (backend.storage == "cmmh" ? "CMMH_READY L=" : "SSD_READY L=") << L << std::endl;
       std::string go;
       if (!std::getline(std::cin, go) || go != "GO")
         throw std::runtime_error("Expected GO after controller NUMA/cache verification");
@@ -229,9 +252,14 @@ int search_disk_index(
     query_result_dists[test_id].resize(recall_at * query_num);
 
     auto stats = new diskann::QueryStats[query_num];
+    for (size_t i = 0; i < query_num; ++i) {
+      stats[i].query_id = i;
+      if (backend.trace) stats[i].trace = std::make_shared<diskann::QueryTrace>();
+    }
+
 
     std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
-    auto                  s = std::chrono::high_resolution_clock::now();
+    auto                  s = std::chrono::steady_clock::now();
 
     if (use_page_search && use_sq) {
 #pragma omp parallel for schedule(dynamic, 1)
@@ -261,7 +289,7 @@ int search_disk_index(
             optimized_beamwidth, search_io_limit, use_reorder_data, stats + i, mem_L);
       }
     }
-    auto                          e = std::chrono::high_resolution_clock::now();
+    auto                          e = std::chrono::steady_clock::now();
     std::chrono::duration<double> diff = e - s;
     float qps = (1.0 * query_num) / (1.0 * diff.count());
 
@@ -303,6 +331,24 @@ int search_disk_index(
       diskann::cout << std::setw(16) << recall << std::endl;
     } else
       diskann::cout << std::endl;
+    const std::string stem = result_output_prefix + "_" + std::to_string(L);
+    diskann::write_query_stats(stem, stats, query_num);
+    diskann::RunMetadata meta;
+    meta.backend = backend.storage; meta.search_mode = use_page_search ? "page" : "beam";
+    meta.pipeline = use_page_search && backend.page_pipeline;
+    meta.layout = backend.partition_layout ? "partition" : "identity";
+    meta.width = beamwidth; meta.helpers = backend.storage == "cmmh" ? backend.helpers : 0;
+    meta.search_threads = num_threads; meta.L = L; meta.K = recall_at; meta.sigma = use_ratio;
+    meta.numa_node = backend.numa_node; meta.trace = backend.trace;
+    meta.mapping_bytes = _pFlashIndex->layout_mapping_bytes();
+    meta.index_prefix = index_path_prefix; meta.graph = disk_file_path; meta.queries = query_file;
+    meta.query_count = query_num; meta.recall = recall; meta.has_ground_truth = calc_recall_flag;
+    meta.node_cache_size = num_nodes_to_cache; meta.mem_L = mem_L; meta.sq = use_sq;
+    meta.io_limit = search_io_limit; meta.main_first_cpu = backend.search_first_cpu;
+    meta.helper_first_cpu = backend.first_cpu;
+    if (auto *memory = dynamic_cast<CmmhAlignedFileReader *>(reader.get()))
+      meta.helper_affinities = memory->helper_affinities();
+    diskann::write_run_metadata(stem, meta, stats, query_num);
     delete[] stats;
   }
 
@@ -356,6 +402,14 @@ int main(int argc, char** argv) {
                        "Pin beam helpers to consecutive CPUs, or -1 to inherit affinity");
     desc.add_options()("cmmh_wait_for_go", po::bool_switch(&backend.wait_for_go),
                        "Wait for controller GO before each measured L");
+    desc.add_options()("measurement_wait_for_go", po::bool_switch(&backend.measurement_wait), "Both backends: wait for GO before each measured L");
+    desc.add_options()("page_pipeline", po::value<int>(&backend.page_pipeline)->default_value(1),
+                       "Page read/compute overlap: 0 wait before computation; 1 original order");
+    desc.add_options()("index_layout", po::value<std::string>(&backend.layout)->default_value("auto"),
+                       "auto/identity/partition; layout is independent of page/beam search");
+    desc.add_options()("search_trace", po::bool_switch(&backend.trace), "Write application event trace CSV");
+    desc.add_options()("search_first_cpu", po::value<int>(&backend.search_first_cpu)->default_value(-1),
+                       "Pin search threads to consecutive CPUs; -1 inherits affinity");
     desc.add_options()("data_type",
                        po::value<std::string>(&data_type)->required(),
                        "data type <int8/uint8/float>");
@@ -397,7 +451,7 @@ int main(int argc, char** argv) {
         po::value<uint32_t>(&num_threads)->default_value(1),
         "Number of search threads (default 1)");
     desc.add_options()("use_reorder_data",
-                       po::bool_switch()->default_value(false),
+                       po::bool_switch(&use_reorder_data)->default_value(false),
                        "Include full precision data in the index. Use only in "
                        "conjuction with compressed data on SSD.");
     desc.add_options()("use_sq",
@@ -419,6 +473,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     po::notify(vm);
+    backend.pipeline_explicit = !vm["page_pipeline"].defaulted();
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';
     return -1;
@@ -471,10 +526,39 @@ int main(int argc, char** argv) {
     return -1;
   }
 
-  if (backend.storage == "cmmh" && !use_page_search) {
-    std::cerr << "This CMM-H direct-load executable requires --search_mode page\n";
-    return -1;
+  if (backend.page_pipeline != 0 && backend.page_pipeline != 1) {
+    std::cerr << "page_pipeline must be 0 or 1\n"; return -1;
   }
+  if (!use_page_search && backend.pipeline_explicit && backend.page_pipeline != 0) {
+    std::cerr << "Beam Search always waits before computation; use --page_pipeline 0 or omit it\n"; return -1;
+  }
+  if (backend.layout != "auto" && backend.layout != "identity" && backend.layout != "partition") {
+    std::cerr << "index_layout must be auto, identity, or partition\n"; return -1;
+  }
+  backend.partition_layout = backend.layout == "partition" ||
+      (backend.layout == "auto" && file_exists(index_path_prefix + "_partition.bin"));
+  if (use_page_search && !backend.partition_layout) {
+    std::cerr << "Page Search requires partition layout\n"; return -1;
+  }
+  if (use_reorder_data && (use_page_search || backend.storage == "cmmh")) {
+    std::cerr << "Reorder vectors are supported only by SSD Beam Search\n"; return -1;
+  }
+  if (backend.search_first_cpu < -1 ||
+      (backend.search_first_cpu >= 0 && uint64_t(backend.search_first_cpu) + num_threads > CPU_SETSIZE)) {
+    std::cerr << "Invalid search CPU range\n"; return -1;
+  }
+  if (backend.storage == "cmmh" && backend.helpers && backend.first_cpu >= 0 && backend.search_first_cpu >= 0 &&
+      backend.first_cpu < backend.search_first_cpu + int(num_threads) &&
+      backend.search_first_cpu < backend.first_cpu + backend.helpers) {
+    std::cerr << "Search and helper CPU ranges must not overlap\n"; return -1;
+  }
+  std::cout << "SEARCH_CONFIG backend=" << backend.storage << " mode=" << search_mode
+            << " page_pipeline=" << (use_page_search && backend.page_pipeline)
+            << " W=" << W << " H=" << (backend.storage == "cmmh" ? backend.helpers : 0)
+            << " T=" << num_threads << " layout=" << (backend.partition_layout ? "partition" : "identity")
+            << " process_affinity=" << diskann::current_cpu_affinity()
+            << " search_first_cpu=" << backend.search_first_cpu << " helper_first_cpu=" << backend.first_cpu
+            << " trace=" << backend.trace << std::endl;
 
   if ((data_type != std::string("float")) &&
       (metric == diskann::Metric::INNER_PRODUCT)) {

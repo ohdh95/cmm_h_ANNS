@@ -55,6 +55,7 @@ struct IOContext {
 #include <thread>
 #include "tsl/robin_map.h"
 #include "utils.h"
+#include "percentile_stats.h"
 
 // NOTE :: all 3 fields must be 512-aligned
 struct AlignedRead {
@@ -79,6 +80,7 @@ struct AlignedRead {
 struct MemoryPage {
   uint64_t offset;
   uint64_t bytes;
+  uint64_t begin = 0; // Optional record offset within the page (Beam Search).
 };
 
 class AlignedFileReader {
@@ -112,6 +114,7 @@ class AlignedFileReader {
   virtual void get_events(IOContext &ctx, int n_ops) = 0;
 
   virtual bool supports_direct_loads() const { return false; }
+  virtual void set_query_stats(IOContext &, diskann::QueryStats *) {}
   virtual const char *memory_address(uint64_t, uint64_t) const {
     throw std::logic_error("reader does not expose direct memory");
   }

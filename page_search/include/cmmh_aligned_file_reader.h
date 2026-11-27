@@ -34,6 +34,8 @@ class CmmhAlignedFileReader final : public AlignedFileReader {
   void get_events(IOContext &ctx, int count) override;
   size_t helper_count() const noexcept { return threads_.size(); }
   bool supports_direct_loads() const override { return true; }
+  void set_query_stats(IOContext &ctx, diskann::QueryStats *stats) override;
+  const std::vector<std::string> &helper_affinities() const { return helper_affinities_; }
   const char *memory_address(uint64_t offset, uint64_t bytes) const override;
   int prepare_beam(const std::vector<MemoryPage> &pages, IOContext &ctx) override;
   void wait_beam(IOContext &ctx, int count) override;
@@ -47,16 +49,20 @@ class CmmhAlignedFileReader final : public AlignedFileReader {
     std::vector<AlignedRead> requests;
     std::vector<MemoryPage> pages;
     bool direct = false;
+    diskann::QueryStats *stats = nullptr;
+    uint64_t beam_id = 0;
+    double helper_cpu_us = 0;
     size_t remaining = 0;
     std::exception_ptr error;
   };
   struct Context {
     IOContext id = 0;
     std::shared_ptr<Batch> batch;
+    diskann::QueryStats *stats = nullptr;
   };
   struct Task { std::shared_ptr<Batch> batch; size_t index; };
   std::shared_ptr<Context> context(IOContext id);
-  void execute(const Task &task) noexcept;
+  void execute(const Task &task, bool helper = false) noexcept;
   void worker(size_t id, int cpu) noexcept;
   static void join(const std::shared_ptr<Batch> &batch);
   int dispatch(const std::shared_ptr<Batch> &batch, const std::shared_ptr<Context> &ctx, size_t count);
@@ -72,6 +78,7 @@ class CmmhAlignedFileReader final : public AlignedFileReader {
   std::map<IOContext, std::shared_ptr<Context>> contexts_;
   std::deque<Task> tasks_;
   std::vector<std::thread> threads_;
+  std::vector<std::string> helper_affinities_;
   size_t ready_workers_ = 0;
   std::exception_ptr startup_error_;
   bool stopping_ = false, opened_ = false;

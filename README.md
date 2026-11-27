@@ -3,9 +3,9 @@
 ## Page search 브랜치
 
 이 브랜치는 [page_search/](page_search/README.md)에 독립 빌드 가능한 CMM-H page search를 포함한다.
-원본 Starling의 페이지 선택·σ 확장·계산/I/O 파이프라인 순서를 유지하며, CMM-H에서는 직접 byte load를 사용한다.
+원본 Starling의 검색 순서를 유지하면서 `--page_pipeline 0/1`로 읽기 완료 대기 위치를 선택한다. SSD/CMM-H 모두 같은 재배치 그래프에서 Page/Beam Search를 실행할 수 있으며 CMM-H는 직접 byte load를 사용한다.
 W=4는 **메인 스레드 1개 + helper 3개**로 읽고, 파이프라인 계산 helper는 추가하지 않는다.
-소스, 원본 SSD 참조 구현, 테스트, [호스트 검증 기록](page_search/docs/VALIDATION.md)을 포함한다.
+쿼리별 CSV·실행 메타데이터·선택적 trace, 원본 SSD 참조 구현, 테스트, [호스트 검증 기록](page_search/docs/VALIDATION.md)을 포함한다.
 
 ```bash
 git clone --branch page-search --single-branch git@github.com:ohdh95/cmm_h_ANNS.git

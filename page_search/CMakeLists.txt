@@ -99,7 +99,10 @@ target_link_libraries(starling_page_search_core
     m
     dl)
 
+execute_process(COMMAND git describe --always --dirty WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+  OUTPUT_VARIABLE PAGE_SEARCH_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 add_executable(page_search apps/page_search.cpp)
+target_compile_definitions(page_search PRIVATE PAGE_SEARCH_SOURCE_REVISION="${PAGE_SEARCH_REVISION}")
 target_include_directories(page_search PRIVATE ${PROJECT_SOURCE_DIR}/include)
 if(NOT MSVC)
   target_compile_options(page_search PRIVATE
@@ -116,7 +119,7 @@ target_link_libraries(page_search
     ${BOOST_PROGRAM_OPTIONS_LIB})
 
 # The original executable is retained as an independent CLI reference.
-add_executable(page_search_ssd_reference apps/ssd_reference.cpp tests/reference_page_search.cpp)
+add_executable(page_search_ssd_reference apps/ssd_reference.cpp tests/reference_page_search.cpp tests/reference_pq_flash_index.cpp)
 target_compile_options(page_search_ssd_reference PRIVATE -march=native $<$<CONFIG:Release>:-Ofast>)
 target_link_libraries(page_search_ssd_reference PRIVATE starling_page_search_core ${BOOST_PROGRAM_OPTIONS_LIB})
 include(CTest)
@@ -133,10 +136,15 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME cmmh_reader_contract COMMAND cmmh_reader_test)
   set_tests_properties(cmmh_reader_contract PROPERTIES TIMEOUT 20 ENVIRONMENT "OMP_DYNAMIC=FALSE")
+  add_executable(ssd_original_equivalence tests/search_equivalence.cpp tests/reference_page_search.cpp tests/reference_pq_flash_index.cpp)
+  target_compile_definitions(ssd_original_equivalence PRIVATE ORIGINAL_REFERENCE)
+  target_compile_options(ssd_original_equivalence PRIVATE -march=native $<$<CONFIG:Release>:-Ofast>)
+  target_link_libraries(ssd_original_equivalence PRIVATE starling_page_search_core)
   add_executable(cmmh_search_equivalence tests/search_equivalence.cpp)
   target_link_libraries(cmmh_search_equivalence PRIVATE starling_page_search_core)
   target_compile_options(cmmh_search_equivalence PRIVATE -march=native)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME application_trace_analysis COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/trace_analysis_test.py)
   add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/observed_page_search.cpp
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/make_pipeline_probe.py
             ${PROJECT_SOURCE_DIR}/src/page_search.cpp ${CMAKE_BINARY_DIR}/observed_page_search.cpp

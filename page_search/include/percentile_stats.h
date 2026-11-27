@@ -16,6 +16,7 @@
 
 #include "distance.h"
 #include "parameters.h"
+#include "search_trace.h"
 
 namespace diskann {
   struct QueryStats {
@@ -32,6 +33,17 @@ namespace diskann {
     unsigned n_cmps = 0;        // # cmps
     unsigned n_cache_hits = 0;  // # cache_hits
     unsigned n_hops = 0;        // # search hops
+
+    uint64_t query_id = 0, beam_id = 0;
+    uint64_t logical_page_requests = 0, beam_count = 0;
+    uint64_t exact_distance_count = 0, centroid_distance_count = 0;
+    uint64_t pq_distance_count = 0, seed_expand_count = 0, extra_expand_count = 0;
+    uint64_t cached_expand_count = 0;
+    double latency_us = 0, search_thread_cpu_us = 0, helper_cpu_us = 0;
+    double prepare_or_submit_us = 0, previous_page_us = 0, cached_node_us = 0;
+    double wait_us = 0, seed_expand_us = 0;
+    std::string search_cpu_affinity;
+    std::shared_ptr<QueryTrace> trace;
   };
 
   template<typename T>

@@ -25,6 +25,8 @@ PS_USE_RATIO="${PS_USE_RATIO:-1.0}"
 SEARCH_IO_LIMIT="${SEARCH_IO_LIMIT:-4294967295}"
 USE_SQ="${USE_SQ:-0}"
 SEARCH_MODE="${SEARCH_MODE:-page}"
+PAGE_PIPELINE="${PAGE_PIPELINE:-1}"
+INDEX_LAYOUT="${INDEX_LAYOUT:-auto}"
 STORAGE_BACKEND="${STORAGE_BACKEND:-cmmh}"
 BACKEND_ARGS=(--storage_backend "${STORAGE_BACKEND}")
 if [[ "${STORAGE_BACKEND}" == "cmmh" ]]; then
@@ -51,6 +53,9 @@ read -r -a SEARCH_L_VALUES <<< "${SEARCH_L}"
 "${BUILD_DIR}/page_search" \
   "${BACKEND_ARGS[@]}" \
   --search_mode "${SEARCH_MODE}" \
+  --page_pipeline "${PAGE_PIPELINE}" \
+  --index_layout "${INDEX_LAYOUT}" \
+  --search_first_cpu "${SEARCH_FIRST_CPU:--1}" \
   --data_type "${DATA_TYPE}" \
   --dist_fn "${DIST_FN}" \
   --index_path_prefix "${INDEX_PATH_PREFIX}" \

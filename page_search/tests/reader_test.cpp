@@ -150,6 +150,10 @@ int main() {
     }
     error_offset = UINT64_MAX;
     reader.prepare_beam(pages, ctx); reader.wait_beam(ctx, 4);
+    offsets.clear();
+    reader.prepare_beam({{4096, 65, 252}}, ctx); reader.wait_beam(ctx, 1);
+    require(offsets == std::set<uint64_t>{4096+192,4096+256}, "unaligned beam record line coverage");
+    rejects([&] { reader.prepare_beam({{4096, 65, 4090}}, ctx); });
     rejects([&] { reader.prepare_beam({{4097, 64}}, ctx); });
     rejects([&] { reader.prepare_beam({{4096, 4097}}, ctx); });
     rejects([&] { reader.prepare_beam({{4096, 0}}, ctx); });

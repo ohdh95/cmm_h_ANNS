@@ -83,6 +83,18 @@ namespace diskann {
         diskann::Metric                     metric = diskann::Metric::L2, bool use_sq = false);
     DISKANN_DLLEXPORT ~PQFlashIndex();
 
+    // Configure once before concurrent searches. Layout and search mode are independent.
+    void set_page_pipeline(bool enabled) { page_pipeline_ = enabled; }
+    void set_partition_layout(bool enabled) {
+      if (load_flag) throw std::logic_error("configure layout before loading the index");
+      partition_layout_ = enabled;
+    }
+    uint64_t layout_mapping_bytes() const {
+      uint64_t bytes = id2page_.capacity() * sizeof(unsigned) + gp_layout_.capacity() * sizeof(std::vector<unsigned>);
+      for (const auto &page : gp_layout_) bytes += page.capacity() * sizeof(unsigned);
+      return bytes;
+    }
+
     // load id to page id and graph partition layout
     DISKANN_DLLEXPORT void load_partition_data(const std::string &index_prefix,
         const _u64 nnodes_per_sector = 0, const _u64 num_points = 0);
@@ -272,8 +284,21 @@ namespace diskann {
 
     // page search
     bool use_page_search_ = true;
+    bool partition_layout_ = false;
+    bool page_pipeline_ = true;
     std::vector<unsigned> id2page_;
     std::vector<std::vector<unsigned>> gp_layout_;
+
+    uint64_t node_page(unsigned id) const {
+      return id2page_.empty() ? id / nnodes_per_sector : id2page_.at(id);
+    }
+    uint64_t node_slot(unsigned id) const {
+      if (id2page_.empty()) return id % nnodes_per_sector;
+      const auto &page = gp_layout_.at(id2page_.at(id));
+      auto found = std::find(page.begin(), page.end(), id);
+      if (found == page.end()) throw std::runtime_error("node missing from partition page");
+      return found - page.begin();
+    }
 
     bool use_sq_ = false;
     float* mins = nullptr;
