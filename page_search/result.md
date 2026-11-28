@@ -188,3 +188,65 @@ Raw: `/home/ohdh95/graduate_work/results/raw/ISPASS-07-PageSearch/pipeline-af-20
 6. `figure6-execution-model.pdf`: 가정한 동일 읽기 입력의 실행 모델.
 
 `table1.csv`, `aggregate.csv`, `comparisons.csv`, `trace-overhead.csv`, `execution-model.csv`, `micro-summary.csv/json`과 동등성 검증 JSON을 함께 보존한다.
+
+
+---
+
+# FEMU SSD / CMM-H Page Search 후속 실험 결과
+
+2026-11-28 요청한 계획의 Phase 1–2를 완료했다. 선행 native SSD 실험과 분리한 코호트 `femu-af-20261128-a1`이다. 양쪽 NAND read 20/40/80µs는 실제 실행한 설정이다. 대표 지점은 Beam L300, Page L168; Recall 차이는 ±0.1 percentage point 이내다.
+
+A=FEMU Beam, B=FEMU Page pipeline ON, C=FEMU Page OFF, D=CMM-H Beam, E=CMM-H Page OFF, F=CMM-H Page ON. 본 측정은 동일10000query·조건별3회, Trace OFF다. 메인1+beam helper3이며 pipeline 전용 helper는 없다. 결과 ID·거리·work counter 및 진단 Trace의 선택/확장 순서 동등성을 검증했다.
+
+## 40µs 대표 결과
+
+| ID | L | Recall % | Mean ± SD ms | Logical/q | NVMe I/O/q | Model NAND/q | Exact/q | PQ/q | Extra/q |
+|---|---|---|---|---|---|---|---|---|---|
+| A | 300 | 96.710 | 6.024 ± 0.031 | 327.37 | 227.51 | 227.51 | 327.4 | 10149.6 | 0.0 |
+| B | 168 | 96.752 | 5.402 ± 0.250 | 158.22 | 139.02 | 139.02 | 2531.5 | 63881.9 | 2373.2 |
+| C | 168 | 96.752 | 7.306 ± 0.295 | 158.22 | 139.02 | 139.02 | 2531.5 | 63881.9 | 2373.2 |
+| D | 300 | 96.710 | 7.187 ± 0.280 | 327.37 | N/A | 226.67 | 327.4 | 10149.6 | 0.0 |
+| E | 168 | 96.752 | 7.661 ± 0.009 | 158.22 | N/A | 139.03 | 2531.5 | 63881.9 | 2373.2 |
+| F | 168 | 96.752 | 6.964 ± 0.005 | 158.22 | N/A | 139.03 | 2531.5 | 63881.9 | 2373.2 |
+
+## 실제 NAND read 지연 민감도
+
+| tR µs | 비교 | 지연 감소율 % | 논리 요청 감소율 % | 모델 NAND 감소율 % |
+|---|---|---|---|---|
+| 20 | FEMU Page/Beam | -21.62 | 51.67 | 38.90 |
+| 20 | CMM-H Page/Beam | -16.08 | 51.67 | 38.66 |
+| 20 | FEMU pipeline | 13.91 | 0.00 | 0.00 |
+| 20 | CMM-H pipeline | 7.57 | 0.00 | 0.00 |
+| 40 | FEMU Page/Beam | 10.33 | 51.67 | 38.90 |
+| 40 | CMM-H Page/Beam | 3.11 | 51.67 | 38.66 |
+| 40 | FEMU pipeline | 26.06 | 0.00 | 0.00 |
+| 40 | CMM-H pipeline | 9.11 | 0.00 | 0.00 |
+| 80 | FEMU Page/Beam | 36.53 | 51.67 | 38.90 |
+| 80 | CMM-H Page/Beam | 29.07 | 51.67 | 38.66 |
+| 80 | FEMU pipeline | 36.23 | 0.00 | 0.00 |
+| 80 | CMM-H pipeline | 13.46 | 0.00 | 0.00 |
+
+감소율은 `(1 − candidate / baseline) × 100`이며 음수는 지연 증가다. SD는 전체 pass 사이 표본 표준편차다. 반복 쿼리들을 독립 실험 반복으로 취급하지 않는다.
+
+## 환경과 검증
+
+- 같은 호스트에서 VM을 순차 실행했다. Xeon Gold6442Y, host kernel6.4.6-cylon-dualslot-fix, guest6.4.6,16vCPU·일반DRAM96GiB·node0. 메인 guest0→host2, beam helpers guest1–3→host3–5, FTLhost12, pollershost13–20. 주파수 정책은 통제하지 않았다.
+- NAND geometry는96GiB,4KiB/page,8channels×8LUNs,256pages/block,1536blocks/plane,1plane/LUN이다. 논리/물리 모델 용량이 같다(OP0%). 프로그램200µs·erase2000µs·channeltransfer0이다. 정확한 유효 값과 namespace 크기는 runtime JSON에 보존했다.
+- FEMU는 기존 CylonFEMU의 같은 FTL/NAND scheduling 기반을 사용한다. 별도 실험 worktree에서 일반 anonymous DRAM backing, 기반 FEMU의 BBSSD 쓰기 매핑, NAND 계측만 추가했다. 원본 CXL 전용 backend와 BBSSD write path는 일반 NVMe 실험에 바로 사용할 수 없었다. CMM-H는 기존 capability 적용 binary를 그대로 사용했다. 소스 차이와 build SHA를 보존했다.
+- FEMU backing RAM은 저장 매체 데이터 보존용이다. 장치 읽기 캐시는 사용하지 않으며, 소프트웨어 캐시 우회 재읽기가 다시 NAND 서비스를 발생시킴을 검증했다. 그래프는 fresh FEMU namespace의ext4에 배치하고 읽기 전용으로 remount했다. 입력384개 이상 페이지의 byte 비교 및 filefrag, O_DIRECT FD를 확인했다. 기존 전체 입력 provenance를 재사용했으며 대형 파일 전체 해시는 다시 계산하지 않았다.
+- SSD guest 소프트웨어 캐시와 CMM-H 장치 캐시는 데이터4915MiB,4KiB·16wayFIFO다. SSD는 파일 페이지 modulo78640, 제출 순서로 completion 후 fill, 중복 in-flight 요청 병합 없음. CMM-H는 물리LPN 기반 set·pending-fill 병합·FTL 처리 순서라는 차이가 있다. 캐시 용량 일치가 매핑/병합 동작 일치를 뜻하지 않는다.
+- 각 측정은 로드·staging·캐시 초기화가 끝난 GO gate부터 SEARCH_MEASURED까지다. 출력 저장 및 카운터 수집은 구간 밖이다. CMM-H20/80은 legacy delay-restore가40µs로 되돌리는 문제를 피하려고 설정 지연을 유지한 채 staging했다. 40µs는 기존 fast staging 뒤40/200/2000 복원을 사용했다.
+- 모델 NAND reads는 실제 서비스 스케줄링에서 센 값이다. FEMU NVMe 제출 I/O·파일시스템 요청·논리 요청과 구분한다. 진단 구간의 NAND 서비스 길이가 설정tR와 맞는지 검증했다. FEMU 측정 중 write/GC/erase/unmapped read는0이었다. CMM-H의 기존 카운터는 mapped demand/prefetch/unmapped allocation이며, 모든 GC NAND 작업을 포함하는 별도 총량 카운터는 없다. 읽기 전용 구간의 GC 경로/소스 조건을 함께 기록한다.
+- 동일/독립 LUN probe는 동일1024페이지 pool에서 각 allocation의1024개 단일 요청을 먼저 측정하여 실제 매핑을 얻고, 그 매핑에 맞춰 batch를 선택한다. 두 장치의 매핑이 다르므로 선택되는 파일 offset도 다를 수 있다. micro의 Trace ON 1회는 검증용이고 OFF2회를 시간 비교에 썼다. ANNS 본 측정은 OFF3회다. 동일20000회 정수 계산으로 ON/OFF를 비교했다.
+- tR0은 경로 오버헤드 진단이다. CMM-H0에서는 기존 disable 명령이program/erase도0으로 바꾸지만 진단 구간에 새 mapping/program은 없음을 확인했다. 경로 오버헤드를 단순 차감해 순수 NAND 비용으로 해석하지 않는다.
+- CMM-H40의 전체 L곡선 일부는 선행 완료 코호트의 동일 binary·설정을 재사용했다. 대표점·진단·20/80은 후속 코호트에서 새로 측정했다. 각 CSV행의 origin/cohort가 출처를 구분한다. Recall 튜닝에 사용한 쿼리가 최종10000query에 포함되는 한계가 있다.
+
+## 그림과 데이터
+
+PDF: Figure1 Recall–Latency, Figure2 Page/Beam, Figure3 Pipeline, Figure4 phase, Figure5 main/helper tail, Figure6 실제 지연 민감도와 별도 가정 모델, Figure7 플랫폼 검증. `aggregate.csv`, `comparisons.csv`, `mapping-concurrency.csv`, `trace-overhead.csv`, `micro-summary.csv`, `diagnostics.json`을 함께 보존했다.
+
+Figure6의 보조 모델은 `serial=S+R+C`, `partial=S+M+max(C,R−M)`의 가정 예시이며 하드웨어 예측이나 측정값 fit이 아니다. Application clock과 QEMU model clock을 서로 정렬하거나 차감하지 않았다. 파일 페이지→LPN→LUN은 filesystem extent/PFN과 실제 서비스 trace로 연결했으며, 매핑 누락 beam은 collision 통계에서 제외하고 coverage를 별도로 적었다.
+
+원자료: `/home/ohdh95/graduate_work/results/raw/ISPASS-07-PageSearch/femu-af-20261128-a1`. 분석: `/home/ohdh95/graduate_work/results/processed/ISPASS-07-PageSearch/femu-af-20261128-a1`. 실행 자동화: `scripts/run-page-femu-experiment.py`, 설정: `configs/page-femu-af-20261128-a1.json`.
+
+이 실험은 같은 NAND 설정을 둔 에뮬레이션 경로의 비교다. 실제 상용 SSD/CMM-H의 성능 순위, CXL 링크 대역폭, 하드웨어 OoO/MLP를 재현했다고 주장하지 않는다. full-helper/device-prefetch 변경과 추가W·sigma·레이아웃 sweeps는 이번 범위 밖이다.
