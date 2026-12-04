@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import statistics
 import struct
+import subprocess
 
 import numpy as np
 
@@ -321,14 +322,33 @@ def main():
     figure=out/'figures'
     figure.mkdir(exist_ok=True)
     selected={k:Path(v) for k,v in read(a.root/'selected-runs.json').items()}
-    c,dirs=ivc(selected,out)
-    d=ivd(selected,out,dirs)
-    erows,e=ive(a.root,selected,out)
+    errors={}
+    try:
+        c,dirs=ivc(selected,out)
+    except (OSError,ValueError,AssertionError) as error:
+        c,dirs=[],{}
+        errors['ivc']=str(error)
+    try:
+        d=ivd(selected,out,dirs)
+    except (OSError,ValueError,AssertionError) as error:
+        d=[]
+        errors['ivd']=str(error)
+    try:
+        erows,e=ive(a.root,selected,out)
+    except (OSError,ValueError,AssertionError) as error:
+        erows,e=[],[]
+        errors['ive']=str(error)
     figures(figure,c,d,e)
     paper(out,c,d,e)
-    complete=(len(c),len(d),len(erows),len(e))==(24,12,750,150)
+    complete=not errors and (len(c),len(d),len(erows),len(e))==(24,12,750,150)
     save(out/'verification.json',dict(complete=complete,ivc_conditions=len(c),ivd_traces=len(d)//4,
-                                      ive_windows=len(erows),ive_window_summary=len(e)))
+                                      ive_windows=len(erows),ive_window_summary=len(e),errors=errors))
+    archive=a.root/'bigann360m-ivc-ive-raw.tar.gz'
+    temporary=archive.with_suffix('.gz.part')
+    subprocess.run(['tar','-I','pigz -p 4 -4','-cf',str(temporary.absolute()),
+                    'runs','inputs','results','logs','selected-runs.json'],cwd=a.root,check=True)
+    temporary.replace(archive)
+    archive.with_suffix('.gz.sha256').write_text(f'{digest(archive)}  {archive.name}\n')
     if not complete:
         raise SystemExit(1)
 

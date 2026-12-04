@@ -194,8 +194,16 @@ def experiment(a, host, Stream):
     argv, graph = args_for(host,binary,a.layout,a.order,prefix,a.levels,a.section,plan)
     save(a.output/'command.json',argv)
     environment = host.environment(list(range(8)))
+    environment['host_cpu_model'] = next(
+        line.split(':',1)[1].strip() for line in Path('/proc/cpuinfo').read_text().splitlines()
+        if line.startswith('model name'))
+    environment['search_vcpu'] = 0
+    environment['search_host_cpu'] = environment['guest_to_host_cpu'][0]
     save(a.output/'environment.json',environment)
-    save(a.output/'binary.json',{'sha256':digest(a.binary),'section':a.section,'order':a.order,'layout':a.layout})
+    revision = subprocess.check_output(
+        ['git','-C',str(Path(__file__).resolve().parent),'rev-parse','HEAD'],text=True).strip()
+    save(a.output/'binary.json',{'sha256':digest(a.binary),'section':a.section,'order':a.order,
+                                'layout':a.layout,'controller_revision':revision})
     status = json.loads(host.q.command('qom-get',{'path':'/machine/peripheral/femu-cxlssd',
                                                  'property':'ispass-trace'}))
     assert status['enabled'] is False
@@ -212,10 +220,13 @@ def experiment(a, host, Stream):
         save(a.output/'placement-before.json',proof)
         save(a.output/'search-timing.json',host.device.delay(False,quiesced=True))
         print(f'{a.layout} {a.section} {a.order} staged',flush=True)
-        gate.proceed()
+        trace_pass = a.section=='ivd'
+        if not trace_pass:
+            gate.proceed()
         paired = {}
         for index,(level,order,windowed,target,run_prefix) in enumerate(cases):
-            gate.wait('CMMH_L_READY', 120, level)
+            if not trace_pass:
+                gate.wait('CMMH_L_READY', 120, level)
             if plan and gate.records['IVCE_PASS'] != {'index':str(index),'windowed':str(int(windowed))}:
                 raise ValueError('guest did not reach the expected IV-E pass')
             order_dir = a.share/'ivc-ive-2026-12-05-orders'/order
@@ -233,7 +244,10 @@ def experiment(a, host, Stream):
                     result = host.stats(target, f'window-{position//200:02}')
                     window_counts.append(checks(result))
                     gate.proceed()
-            gate.wait('CMMH_L_MEASURED', 2400, level)
+            if trace_pass:
+                gate.wait('CMMH_MEASURED', 2400)
+            else:
+                gate.wait('CMMH_L_MEASURED', 2400, level)
             result = host.stats(target,'cylon_stats')
             tail = checks(result)
             if windowed and tail != 0:
@@ -244,7 +258,7 @@ def experiment(a, host, Stream):
             for key, suffix in [('queries.csv','_query_stats.csv'),('ids.bin','_idx_uint32.bin'),
                                 ('distances.bin','_dists_float.bin')]:
                 host.guest.fetch(f'{run_prefix}_{level}{suffix}',target/key)
-            if a.section=='ivd':
+            if trace_pass:
                 host.guest.fetch(f'{run_prefix}_{level}_page_trace.bin',target/'page_trace.bin')
             timings=latency(target/'queries.csv',order_dir/'ids.bin',level)
             save(target/'summary.json',{'verified':True,'layout':a.layout,'section':a.section,'order':order,
@@ -258,8 +272,10 @@ def experiment(a, host, Stream):
                     raise ValueError(f'ungated and windowed runs disagreed on NAND count or output for {order}')
                 paired[order]=result
             print(f'PASS {a.layout} {a.section} {target.name} L={level} {count/n:.2f} NAND/query',flush=True)
-            gate.proceed()
-        gate.wait('CMMH_MEASURED', 180)
+            if not trace_pass:
+                gate.proceed()
+        if not trace_pass:
+            gate.wait('CMMH_MEASURED', 180)
         end=verify_backing(host,stream,gate.records['CMMH_BACKING'],binary,graph,0)
         save(a.output/'placement-after.json',end)
         if proof['pfn_samples']!=end['pfn_samples']:
@@ -268,9 +284,10 @@ def experiment(a, host, Stream):
         stream.close(False)
         fail=False
     finally:
-        if stream is not None and fail:
+        if fail:
             try:
-                stream.close(True)
+                if stream is not None:
+                    stream.close(True)
             finally:
                 host.device.delay(False,quiesced=True)
 
@@ -288,6 +305,8 @@ def main():
     from re import fullmatch
     assert fullmatch(r'(original|smoke|seed-4[2-6])',a.order)
     assert all(level in LEVELS for level in a.levels) and len(set(a.levels))==len(a.levels)
+    if a.section=='ivd' and a.levels!=[300]:
+        raise ValueError('IV-D requires a single L=300 logical trace')
     if a.section=='ive' and (a.levels!=[300] or a.order!=BASELINE
         or any(not fullmatch(r'seed-4[2-6]',name) for name in a.orders)
         or len(set(a.orders))!=len(a.orders)):
