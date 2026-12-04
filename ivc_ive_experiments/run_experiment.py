@@ -132,7 +132,7 @@ def verify_backing(host, process, backing, binary, graph, cpu):
     return proof
 
 
-def args_for(host, binary, layout, order, prefix, levels, section, plan):
+def args_for(host, binary, layout, order, prefix, levels, section, plan, trace_capacity):
     mount = PurePosixPath(host.info['input_mount'])
     share = mount/'iv-a-deferred-layouts-2026-12-04'
     files = mount/'ivc-ive-2026-12-05-orders'/order
@@ -155,7 +155,7 @@ def args_for(host, binary, layout, order, prefix, levels, section, plan):
     if layout!='diskann':
         argv += ['--layout_map_file',str(share/layout/'bigann360m_partition.bin')]
     if section=='ivd':
-        argv += ['--page_reference_trace','--page_trace_max_records','8000000']
+        argv += ['--page_reference_trace','--page_trace_max_records',str(trace_capacity)]
     else:
         argv += ['--cmmh_helper_load','false','--cmmh_helper_workers','0',
                  '--cmmh_helper_queue_depth','0','--cmmh_helper_lookahead','0']
@@ -191,7 +191,7 @@ def experiment(a, host, Stream):
         local_plan = a.output/'pass-plan.txt'
         local_plan.write_text('\n'.join(lines)+'\n')
         host.guest.upload(local_plan,plan)
-    argv, graph = args_for(host,binary,a.layout,a.order,prefix,a.levels,a.section,plan)
+    argv, graph = args_for(host,binary,a.layout,a.order,prefix,a.levels,a.section,plan,a.trace_capacity)
     save(a.output/'command.json',argv)
     environment = host.environment(list(range(8)))
     environment['host_cpu_model'] = next(
@@ -301,12 +301,18 @@ def main():
     parser.add_argument('--order',default=BASELINE)
     parser.add_argument('--levels',type=int,nargs='+',default=[300])
     parser.add_argument('--orders',nargs='+',default=[f'seed-{seed}' for seed in range(42,47)])
+    parser.add_argument('--trace-capacity',type=int)
     a=parser.parse_args()
     from re import fullmatch
     assert fullmatch(r'(original|smoke|seed-4[2-6])',a.order)
     assert all(level in LEVELS for level in a.levels) and len(set(a.levels))==len(a.levels)
     if a.section=='ivd' and a.levels!=[300]:
         raise ValueError('IV-D requires a single L=300 logical trace')
+    if a.trace_capacity is None:
+        retry = {'02':2,'03':4}.get(a.output.name.rsplit('-',1)[-1],1)
+        a.trace_capacity=8_000_000*retry
+    if not 0<a.trace_capacity<=32_000_000:
+        raise ValueError('logical trace capacity must not exceed 32 million records')
     if a.section=='ive' and (a.levels!=[300] or a.order!=BASELINE
         or any(not fullmatch(r'seed-4[2-6]',name) for name in a.orders)
         or len(set(a.orders))!=len(a.orders)):
