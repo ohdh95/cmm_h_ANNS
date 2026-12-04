@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import struct
 import time
 from urllib.request import Request, urlopen
@@ -19,20 +18,26 @@ NODES = 180_000_000
 QUERY_BYTES = 8+10_000*ROW_BYTES
 
 
-def request_span(url, start, stop, total):
-    request = Request(url, headers={'Range':f'bytes={start}-{stop-1}','Accept-Encoding':'identity'})
+def request_span(url, start, stop, total, etag=None):
+    headers={'Range':f'bytes={start}-{stop-1}','Accept-Encoding':'identity'}
+    if etag:
+        headers['If-Match']=etag
+    request = Request(url, headers=headers)
     response = urlopen(request, timeout=30)
     if response.status!=206 or response.headers.get('Content-Range')!=f'bytes {start}-{stop-1}/{total}':
         response.close()
         raise IOError(f'official server did not accept byte span {start}:{stop} of {total}')
+    if etag and response.headers.get('ETag')!=etag:
+        response.close()
+        raise IOError('official DEEP1B source changed between byte spans')
     return response
 
 
-def fetch_span(url, fd, start, stop, total):
+def fetch_span(url, fd, start, stop, total, etag=None):
     error = None
     for attempt in range(5):
         try:
-            with request_span(url,start,stop,total) as stream:
+            with request_span(url,start,stop,total,etag) as stream:
                 cursor=start
                 while cursor<stop:
                     block=stream.read(min(1024**2,stop-cursor))
@@ -58,6 +63,7 @@ def download(folder, nodes):
     folder.mkdir(parents=True,exist_ok=True)
     url=SOURCE+'base.1B.fbin'
     with request_span(url,0,8,BASE_BYTES) as header:
+        etag=header.headers.get('ETag')
         if header.read() != struct.pack('<II',1_000_000_000,96):
             raise ValueError('unexpected official DEEP1B source header')
     destination=folder/f'base.{nodes//1_000_000}M.fbin'
@@ -65,8 +71,9 @@ def download(folder, nodes):
     size=8+nodes*ROW_BYTES
     if not destination.exists():
         part=destination.with_suffix('.partial')
-        progress=json.loads(progress_file.read_text()) if progress_file.is_file() else {'bytes':size,'finished':[]}
-        if progress['bytes']!=size or (progress['finished'] and (not part.exists() or part.stat().st_size!=size)):
+        progress=json.loads(progress_file.read_text()) if progress_file.is_file() else {'bytes':size,'etag':etag,'finished':[]}
+        if (progress['bytes']!=size or progress['etag']!=etag
+            or (progress['finished'] and (not part.exists() or part.stat().st_size!=size))):
             raise ValueError('saved download progress does not describe this DEEP prefix')
         with part.open('r+b' if part.exists() else 'w+b') as stream:
             fd=stream.fileno()
@@ -77,7 +84,7 @@ def download(folder, nodes):
                 raise ValueError('invalid DEEP segment checkpoint')
             written=set(progress['finished'])
             with ThreadPoolExecutor(max_workers=4) as pool:
-                pending={pool.submit(fetch_span,url,fd,start,stop,BASE_BYTES):idx
+                pending={pool.submit(fetch_span,url,fd,start,stop,BASE_BYTES,etag):idx
                          for idx,(start,stop) in enumerate(spans) if idx not in written}
                 try:
                     for f in as_completed(pending):
@@ -111,7 +118,8 @@ def download(folder, nodes):
                 raise ValueError(f'invalid DEEP input {path}')
     save(folder/'source.json',{'base_url':url,'base_source_payload_range':[8,size-1],
         'source_rows':'original DEEP1B rows 0 through 179999999, retained order',
-        'query_url':SOURCE+query.name,'base_sha256':digest(destination),'query_sha256':digest(query)})
+        'source_etag':etag,'query_url':SOURCE+query.name,
+        'base_sha256':digest(destination),'query_sha256':digest(query)})
     return destination,query
 
 
