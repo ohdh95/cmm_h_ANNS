@@ -1,0 +1,49 @@
+--- a/hw/femu/ispass-trace-buffer.h
++++ b/hw/femu/ispass-trace-buffer.h
+@@ -31,12 +31,13 @@
+ /* These are QEMU_CLOCK_REALTIME model coordinates, NOT MONOTONIC_RAW.
+  * A reservation may start in the future (or precede FTL dispatch). */
+ typedef struct IspassNandSchedule {
+-    uint64_t command_ns, start_ns, end_ns;
++    uint64_t command_ns, start_ns, end_ns, physical_page;
+     int32_t channel_id, lun_id;
+     uint32_t valid;
+ } IspassNandSchedule;
+ static inline void ispass_set_schedule(IspassNandSchedule *s, uint64_t command,
+-                                      uint64_t start, uint64_t end, int ch, int lun)
++                                      uint64_t start, uint64_t end, int ch, int lun,
++                                      uint64_t physical_page)
+ {
+     if (!s) return;
+     s->command_ns = command;
+@@ -44,6 +45,7 @@
+     s->end_ns = end;
+     s->channel_id = ch;
+     s->lun_id = lun;
++    s->physical_page = physical_page;
+     s->valid = 1;
+ }
+ typedef struct IspassEvent {
+--- a/hw/femu/bbssd/ftl.c
++++ b/hw/femu/bbssd/ftl.c
+@@ -653,7 +653,8 @@
+         lun->next_lun_avail_time = nand_stime + spp->pg_rd_lat;
+         lat = lun->next_lun_avail_time - cmd_stime;
+         ispass_set_schedule(schedule, cmd_stime, nand_stime,
+-                            lun->next_lun_avail_time, ppa->g.ch, ppa->g.lun);
++                            lun->next_lun_avail_time, ppa->g.ch, ppa->g.lun,
++                            ppa->ppa);
+ #if 0
+         lun->next_lun_avail_time = nand_stime + spp->pg_rd_lat;
+ 
+--- a/hw/femu/ispass-trace.c
++++ b/hw/femu/ispass-trace.c
+@@ -172,6 +172,8 @@
+         e.model_end_ns = r->model.end_ns;
+         e.channel_id = r->model.channel_id;
+         e.lun_id = r->model.lun_id;
++        /* Bit 63 tags the mapped PPA in aux. Valid mapped pages clear rsv. */
++        e.aux = r->model.physical_page | (UINT64_C(1) << 63);
+     }
+     e.scheduled_event = event_type == ISP_NAND_SERVICE_START;
+     ispass_append(&n->ispass_trace->buffer, r->epoch, e);

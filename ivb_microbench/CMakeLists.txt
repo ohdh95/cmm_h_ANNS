@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(ivb_read_overlap LANGUAGES CXX)
+find_package(Threads REQUIRED)
+add_executable(read_overlap src/read_overlap.cpp)
+target_compile_features(read_overlap PRIVATE cxx_std_17)
+target_compile_options(read_overlap PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(read_overlap PRIVATE Threads::Threads)

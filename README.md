@@ -47,3 +47,7 @@ python3 -B ../tests/unit/test-femu-spte-coherence.py
 호스트 커널은 [Cylon_kernel 브랜치](https://github.com/ohdh95/cmm_h_ANNS/tree/Cylon_kernel)를 참고한다.
 Guest 커널, VM 이미지, 데이터·인덱스와 DiskANN은 이 브랜치에 포함하지 않는다.
 이번 게시 작업에서는 재빌드·부팅·실험을 수행하지 않았다.
+
+## IV-B read-overlap benchmark
+
+[Build, measurement, and result verification](ivb_microbench/README.md).
