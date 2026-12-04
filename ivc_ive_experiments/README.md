@@ -26,3 +26,5 @@ BIGANN360M의 DiskANN, Starling, MARGO가 같은 노드 레코드와 PQ 데이�
 ## 재현 기록
 
 호스트는 Xeon Gold 6426Y이고 검색 작업은 guest vCPU 0에 고정한다. 원래 논문에 기록된 호스트는 Xeon Gold 6442Y다. 측정의 실제 QEMU SHA-256, CPU 배치, 지속적인 backing 검증과 layout hash는 각 결과 디렉터리에 남는다.
+
+적재 후 FTL은 VM에 남는다. 현재 장치 카운터의 쓰기와 unmapped allocation은 검사할 수 있으며, GC 동작을 직접 세는 카운터는 이 VM에서 제공되지 않는다.
