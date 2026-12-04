@@ -1,0 +1,9 @@
+{
+  "benchmark_commit": "bf9844ef74f1fb2963a789b7af7d7ff7684ad5ab",
+  "measured_source_revision": "bf9844ef74f1fb2963a789b7af7d7ff7684ad5ab",
+  "diagnostic_only": false,
+  "manifest_sha256": "43f2885e27fbe3769adf76a5c54adebebab81b65a437c40d7e34f36e965ce075",
+  "raw_asset": "ivb-read-overlap-2026-12-04-full-ppa-raw.tar.gz",
+  "raw_sha256": "3f48851bd902aebdde7753b8f1e05199cc1d58082e6a180f2ef0fc58f19bf215",
+  "raw_bytes": 74702877
+}

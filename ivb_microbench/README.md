@@ -49,3 +49,5 @@ ninja qemu-system-x86_64 tests/unit/test-femu-cxl-pending-fill tests/unit/test-f
 ## 측정 결과
 
 - [2026-12-04 채널·LUN 진단](results/2026-12-04-diagnostic/README.md)
+
+- [2026-12-04 전체 PPA 검증](results/2026-12-04-full-ppa/README.md)
