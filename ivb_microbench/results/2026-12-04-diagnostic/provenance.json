@@ -1,0 +1,10 @@
+{
+  "benchmark_commit": "bf9844ef74f1fb2963a789b7af7d7ff7684ad5ab",
+  "measured_source_revision": "unrecorded",
+  "diagnostic_only": true,
+  "manifest_sha256": "7fe2939e934721eab6dfb7d76791cdec44eb897eddca9932d5c93538127d5798",
+  "raw_asset": "ivb-read-overlap-2026-12-04-diagnostic-raw.tar.gz",
+  "raw_sha256": "14a8114dd2a59cacec029392804c4810ac1f220b6c148a74772dc15d538bca57",
+  "raw_bytes": 71254399,
+  "source_note": "Run began before its implementation was committed. The published implementation contains the measured guest source. The guest executable SHA-256 was checked against the retained build."
+}

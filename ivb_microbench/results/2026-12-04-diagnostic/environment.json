@@ -1,0 +1,146 @@
+{
+  "host_kernel": "6.4.6-cylon-dualslot-fix",
+  "guest_kernel": "6.12.7-iva",
+  "qemu_sha256": "b47a0d98f26e086ce6cbe322c8499d00cd8691d9c49dc7b189096d6d91d7d91a",
+  "guest_nodes": {
+    "region": "region0",
+    "memdev": "mem0",
+    "dax": "dax0.0",
+    "nvme": "/dev/nvme0",
+    "guest_boot_id": "97e8a98f-a985-4065-8e8a-e74aa8628da5",
+    "cmmh_gpa_base": 148444807168,
+    "cmmh_bytes": 103079215104,
+    "cmmh_node": 1,
+    "lsa_bytes": 0,
+    "online_blocks": 47,
+    "dram_node": 0,
+    "input_mount": "/mnt/iva-inputs"
+  },
+  "qemu_arguments": [
+    "${HOST_PATH}/qemu-system-x86_64-iva-runas",
+    "-L",
+    "${HOST_PATH}/pc-bios",
+    "-name",
+    "iva-cylon-360m,debug-threads=on",
+    "-no-user-config",
+    "-nodefaults",
+    "-display",
+    "none",
+    "-monitor",
+    "none",
+    "-serial",
+    "file:${HOST_PATH}/guest-serial.log",
+    "-machine",
+    "q35,accel=kvm,nvdimm=on,cxl=on,cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=98304M",
+    "-cpu",
+    "host",
+    "-smp",
+    "16",
+    "-m",
+    "96G,maxmem=128G,slots=8",
+    "-object",
+    "memory-backend-ram,size=96G,policy=bind,host-nodes=0,id=ram-node0",
+    "-numa",
+    "node,nodeid=0,cpus=0-15,memdev=ram-node0",
+    "-drive",
+    "file=${HOST_PATH}/root.qcow2,if=none,format=qcow2,id=osdisk",
+    "-device",
+    "virtio-blk-pci,drive=osdisk,bootindex=1",
+    "-qmp",
+    "unix:${HOST_PATH}/qmp.sock,server=on,wait=off",
+    "-netdev",
+    "user,id=guestnet,hostfwd=tcp:127.0.0.1:22290-:22",
+    "-device",
+    "virtio-net-pci,netdev=guestnet",
+    "-fsdev",
+    "local,id=inputs,path=${HOST_PATH}/iv-a-stage0-NmU8r8-share,security_model=none,readonly=on",
+    "-device",
+    "virtio-9p-pci,fsdev=inputs,mount_tag=iva_inputs",
+    "-device",
+    "femu,id=femu-cxlssd,backend_dev=/dev/mem,devsz_mb=98304,namespaces=1,femu_mode=6,secsz=512,secs_per_pg=8,pgs_per_blk=256,blks_per_pl=1536,pls_per_lun=1,luns_per_ch=8,nchs=8,pg_rd_lat=40000,pg_wr_lat=200000,blk_er_lat=2000000,ch_xfer_lat=0,gc_thres_pcent=75,gc_thres_pcent_high=95,bufsz_mb=4915,replacement=2,prefetch_degree=0,buffer_way=4,cxl_skip_ftl=0,multipoller_enabled=1,cxl-stats-map-digest=off,bdev_offset=687194767360,hpa_base=687194767360",
+    "-device",
+    "pxb-cxl,bus_nr=12,bus=pcie.0,id=cxl.1",
+    "-device",
+    "cxl-rp,port=0,bus=cxl.1,id=root_port13,chassis=0,slot=2",
+    "-device",
+    "cxl-type3,bus=root_port13,femu=femu-cxlssd,id=cxl-ssd0",
+    "-drive",
+    "file=${HOST_PATH}/seed.iso,if=none,format=raw,readonly=on,id=cloudseed",
+    "-device",
+    "virtio-blk-pci,drive=cloudseed,bus=pcie.0",
+    "-runas",
+    "${HOST_USER}",
+    "-S",
+    "-pidfile",
+    "${HOST_PATH}/qemu.pid"
+  ],
+  "memory": {
+    "base-memory": 103079215104,
+    "plugged-memory": 0
+  },
+  "device": {
+    "femu_mode": 6,
+    "devsz_mb": 98304,
+    "secsz": 512,
+    "secs_per_pg": 8,
+    "nchs": 8,
+    "luns_per_ch": 8,
+    "pg_rd_lat": 40000,
+    "pg_wr_lat": 200000,
+    "blk_er_lat": 2000000,
+    "bufsz_mb": 4915,
+    "buffer_way": 4,
+    "replacement": 2,
+    "prefetch_degree": 0,
+    "cxl_skip_ftl": 0,
+    "pgs_per_blk": 256,
+    "blks_per_pl": 1536,
+    "pls_per_lun": 1,
+    "multipoller_enabled": 1,
+    "cxl-stats-map-digest": false,
+    "bdev_offset": 687194767360,
+    "hpa_base": 687194767360
+  },
+  "guest_to_host_cpu": {
+    "0": 10,
+    "1": 11,
+    "2": 12,
+    "3": 13,
+    "4": 14
+  },
+  "ftl_and_poller_cpus": {
+    "414525": [
+      0
+    ],
+    "484988": [
+      1
+    ],
+    "484989": [
+      2
+    ],
+    "484990": [
+      3
+    ],
+    "484991": [
+      4
+    ],
+    "484992": [
+      5
+    ],
+    "484993": [
+      6
+    ],
+    "484994": [
+      7
+    ],
+    "484995": [
+      8
+    ],
+    "414212": [
+      9
+    ]
+  },
+  "guest_binary_sha256": "388a7262ae7751213a00360a25f68d17ecbe3ffd885f7cbedf102423318758e3",
+  "source_revision": "unrecorded",
+  "full_ppa_required": false
+}

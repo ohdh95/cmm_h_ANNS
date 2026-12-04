@@ -45,3 +45,7 @@ ninja qemu-system-x86_64 tests/unit/test-femu-cxl-pending-fill tests/unit/test-f
 - 기존 플랫폼 수치와 별도로 분석한다. Guest 배치 지연은 시작 신호에서 마지막 읽기 완료까지이고, 모델 중첩도는 NAND 서비스 구간 길이 합을 합집합 길이로 나눈 값이다. 호스트 모델 시간과 게스트 타이머의 차분을 사용하지 않는다.
 
 장치 제어 및 인증된 SSH/QMP 어댑터는 앞선 IV-A portable controller의 mailbox·trace 검증을 사용한다.
+
+## 측정 결과
+
+- [2026-12-04 채널·LUN 진단](results/2026-12-04-diagnostic/README.md)
