@@ -123,7 +123,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         throw std::invalid_argument("CMM-H cell has no query file");
     }
     diskann::load_aligned_bin<T>(query_file, query, query_num, query_dim, query_aligned_dim);
-    const std::vector<uint32_t> original_query_ids = diskann::load_original_query_ids(query_ids_file, query_num);
+    std::vector<uint32_t> original_query_ids = diskann::load_original_query_ids(query_ids_file, query_num);
     if (formal_plan)
     {
         if (query_num != 10000 || query_dim != 128)
@@ -312,16 +312,73 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                      "================================================================="
                   << std::endl;
 
-    std::vector<std::vector<uint32_t>> query_result_ids(Lvec.size());
-    std::vector<std::vector<float>> query_result_dists(Lvec.size());
+    struct RepeatedQueryPass
+    {
+        std::string query_file;
+        std::string truth_file;
+        std::string ids_file;
+        std::string output_prefix;
+        bool counters_at_windows;
+    };
+    std::vector<RepeatedQueryPass> ivce_passes;
+    std::vector<uint32_t> pass_levels = Lvec;
+    if (const char *schedule = std::getenv("DISKANN_IVCE_PASS_PLAN"))
+    {
+        if (!runtime_config.cmmh_backing || formal_plan || !wait_for_go || !raw_primary || !calc_recall_flag ||
+            num_threads != 1 || beamwidth != 4 || Lvec.size() != 1 || Lvec.front() != 300 ||
+            query_num % 200 != 0 || filtered_search || runtime_config.helper_load.enabled)
+            throw std::invalid_argument("IV-E pass scheduling requires a parked, fixed T1/W4/L300 search");
+        std::ifstream plan(schedule);
+        if (!plan)
+            throw std::invalid_argument("cannot read IV-E pass plan");
+        for (std::string line; std::getline(plan, line);)
+        {
+            std::istringstream row(line);
+            RepeatedQueryPass pass{};
+            int windowed;
+            std::string extra;
+            if (!(row >> pass.query_file >> pass.truth_file >> pass.ids_file >> pass.output_prefix >> windowed) ||
+                (windowed != 0 && windowed != 1) || (row >> extra))
+                throw std::invalid_argument("invalid IV-E pass row");
+            pass.counters_at_windows = windowed == 1;
+            diskann::require_measurement_outputs_absent(pass.output_prefix, Lvec, recall_at);
+            ivce_passes.push_back(pass);
+        }
+        if (ivce_passes.empty())
+            throw std::invalid_argument("empty IV-E pass plan");
+        pass_levels.assign(ivce_passes.size(), Lvec.front());
+    }
+
+    std::vector<std::vector<uint32_t>> query_result_ids(pass_levels.size());
+    std::vector<std::vector<float>> query_result_dists(pass_levels.size());
 
     uint32_t optimized_beamwidth = 2;
 
     double best_recall = 0.0;
 
-    for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
+    for (uint32_t test_id = 0; test_id < pass_levels.size(); test_id++)
     {
-        uint32_t L = Lvec[test_id];
+        uint32_t L = pass_levels[test_id];
+        const auto *pass = ivce_passes.empty() ? nullptr : &ivce_passes[test_id];
+        const auto &pass_prefix = pass ? pass->output_prefix : result_output_prefix;
+        if (pass)
+        {
+            const auto expected_rows = query_num;
+            const auto expected_dim = query_dim;
+            diskann::aligned_free(query);
+            query = nullptr;
+            diskann::load_aligned_bin<T>(pass->query_file, query, query_num, query_dim, query_aligned_dim);
+            delete[] gt_ids;
+            delete[] gt_dists;
+            gt_ids = nullptr;
+            gt_dists = nullptr;
+            diskann::load_truthset(pass->truth_file, gt_ids, gt_dists, gt_num, gt_dim);
+            if (gt_num != expected_rows || query_num != expected_rows || query_dim != expected_dim)
+                throw std::invalid_argument("IV-E query/ground-truth geometry changed between passes");
+            original_query_ids = diskann::load_original_query_ids(pass->ids_file, query_num);
+            diskann::require_original_query_id_permutation(original_query_ids, query_num);
+            diskann::cout << "IVCE_PASS index=" << test_id << " windowed=" << pass->counters_at_windows << std::endl;
+        }
 
         if (L < recall_at)
         {
@@ -363,9 +420,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             steady_batch_start = std::chrono::steady_clock::now();
         }
 
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t i = 0; i < (int64_t)query_num; i++)
-        {
+        auto search_one_query = [&](int64_t i) {
             if (!filtered_search)
             {
                 _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
@@ -389,6 +444,30 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                     query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
                     use_reorder_data, stats.get() + i);
             }
+        };
+        if (pass && pass->counters_at_windows)
+        {
+            for (size_t i = 0; i < query_num; ++i)
+            {
+                search_one_query(static_cast<int64_t>(i));
+                const size_t completed = i + 1;
+                if (completed % 200 == 0)
+                {
+                    diskann::cout << "IVCE_WINDOW cell=" << cell_name << " l=" << L
+                                  << " completed=" << completed << std::endl;
+                    std::string token;
+                    const std::string expected = "ACK_WINDOW " + cell_name + " " + std::to_string(L) + " " +
+                                                 std::to_string(completed);
+                    if (!std::getline(std::cin, token) || token != expected)
+                        throw std::runtime_error("IV-E window was not acknowledged");
+                }
+            }
+        }
+        else
+        {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t i = 0; i < static_cast<int64_t>(query_num); ++i)
+                search_one_query(i);
         }
         // Include tail helper work in batch latency/QPS and prevent helper
         // loads from crossing the controller's per-L cache/counter barrier.
@@ -618,7 +697,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         print_zero_copy_stage(1, "CPU1");
         print_zero_copy_stage(2, "CPU2");
         print_zero_copy_stage(3, "CPU3");
-        const std::string raw_stats_file = diskann::raw_query_stats_path(result_output_prefix, L);
+        const std::string raw_stats_file = diskann::raw_query_stats_path(pass_prefix, L);
         diskann::write_raw_query_stats_csv(raw_stats_file, cell_name, L, stats.get(), query_num, original_query_ids,
                                            tsc_calibration, runtime_config.timing_policy);
         diskann::cout << "RAW_QUERY_STATS"
@@ -635,12 +714,12 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             diskann::cout << " tsc_hz=" << std::setprecision(17) << tsc_calibration.hz;
         }
         diskann::cout << std::setprecision(2) << std::endl;
-        diskann::write_query_result_bins_no_replace(result_output_prefix, L, query_result_ids[test_id].data(),
+        diskann::write_query_result_bins_no_replace(pass_prefix, L, query_result_ids[test_id].data(),
                                                     query_result_dists[test_id].data(), query_num, recall_at);
         diskann::cout << "QUERY_RESULT_BINS"
                       << " cell=" << cell_name << " l=" << L << " rows=" << query_num << " dimensions=" << recall_at
-                      << " ids_path=" << std::quoted(diskann::query_result_ids_path(result_output_prefix, L))
-                      << " dists_path=" << std::quoted(diskann::query_result_dists_path(result_output_prefix, L))
+                      << " ids_path=" << std::quoted(diskann::query_result_ids_path(pass_prefix, L))
+                      << " dists_path=" << std::quoted(diskann::query_result_dists_path(pass_prefix, L))
                       << " publication=no-overwrite" << std::endl;
         if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
             diskann::cmmh_l_measured_ack_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);
