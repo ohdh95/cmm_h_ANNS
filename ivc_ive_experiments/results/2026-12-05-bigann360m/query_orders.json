@@ -1,0 +1,65 @@
+{
+  "original": {
+    "queries": 10000,
+    "seed": null,
+    "sha256": {
+      "queries.bin": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552",
+      "gt.bin": "c4edb213365eb82752493f794a3d62c1e8fd6fe490d11069f8ade064324f70de",
+      "ids.bin": "9140e019602b8628f6f4a6aac3658bf206e332a92943eb113fb2b465fecc55d6"
+    }
+  },
+  "smoke": {
+    "queries": 120,
+    "seed": null,
+    "sha256": {
+      "queries.bin": "68fc1eaac3f22af0b87acd33c71af5816c34d4a514c639690a6deccab151137f",
+      "gt.bin": "3ca38024089c6461e09c84562c9eb163eff40791e77184fdb4670a45b657500c",
+      "ids.bin": "7f029d8e2f46f92626827ee8daa966064970b15ee6fbdb9d44880f2372dbfd38"
+    }
+  },
+  "seed-42": {
+    "queries": 10000,
+    "seed": 42,
+    "sha256": {
+      "queries.bin": "6650616259afebce1546fd687010745115ba50ca8a1a3122da123fc46cc359a1",
+      "gt.bin": "099b1e279e30caeb168291926d3a15669f65e67a659c714b84f9148a6c2bd744",
+      "ids.bin": "b48a87045342eaf4a25e65d85d4a7466f2019047943f0179bb11111a7355b246"
+    }
+  },
+  "seed-43": {
+    "queries": 10000,
+    "seed": 43,
+    "sha256": {
+      "queries.bin": "095235fba2483053482bf68cf37823e8f6a6d2a800e4b8b5159acaf182ab0f43",
+      "gt.bin": "ad87fdaeeb1c619c32511dbfc3b94c534739b80bb9598ce637b83f2b909d098c",
+      "ids.bin": "7df03718faf952cd28f8a69ecaaf80b50c4788973bffaf13fa6222ff49dd1642"
+    }
+  },
+  "seed-44": {
+    "queries": 10000,
+    "seed": 44,
+    "sha256": {
+      "queries.bin": "dfb1027d84b9399ce27fb927ded49f3a554eaf6367807a2b45d70d4629514507",
+      "gt.bin": "597c112475e1cd60073bcd07d50bbe689e8d88a0afaf0a18614ecb8874332b04",
+      "ids.bin": "c9f7ec0b16d39b145a79ad6cb639eb3e45f2ce412d0a43b3aa7f51fd9e594636"
+    }
+  },
+  "seed-45": {
+    "queries": 10000,
+    "seed": 45,
+    "sha256": {
+      "queries.bin": "648de4f9b628668716dd9e9a5e7baba5b445ac574ab820e215c5c3e26030e9ac",
+      "gt.bin": "e649be0d4efcc72083b607fd2553bb5536d1a9dea068674d1d83eaf9a5f6b939",
+      "ids.bin": "7608c045014624adae03e6d838229f4b03cbb9b9dc8fd12e760e0494fb796da0"
+    }
+  },
+  "seed-46": {
+    "queries": 10000,
+    "seed": 46,
+    "sha256": {
+      "queries.bin": "177b51529c7707076f43ff25ba370cecde494f8dfd5cad46cc20a5e289aa794e",
+      "gt.bin": "2c6b6c3ec826ca14a52925e5b4b04322888c8e4d9448ea741540fee4f924680e",
+      "ids.bin": "39e36dc98864184af484b0cf64e4b8656cd4c1da2fc0e074f5f7b12bf5618344"
+    }
+  }
+}

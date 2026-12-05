@@ -1,0 +1,23 @@
+metric,scope,old_value,new_value,change,old_source
+latency reduction (%),IV-C L=300 starling,22.66,22.54558695276461,-0.11441304723539147,original paper values listed in experiment plan
+NAND reduction (%),IV-C L=300 starling,24.17,23.49461132612817,-0.6753886738718329,original paper values listed in experiment plan
+latency reduction (%),IV-C L=300 margo,22.6,22.41938157988145,-0.18061842011855234,original paper values listed in experiment plan
+NAND reduction (%),IV-C L=300 margo,23.53,23.4525949025702,-0.07740509742979995,original paper values listed in experiment plan
+normalized unique pages,IV-D diskann,1,1.0,0.0,original paper values listed in experiment plan
+one-touch pages (%),IV-D diskann,91.57,91.55546895116673,-0.014531048833262616,original paper values listed in experiment plan
+FIFO miss rate (%),IV-D diskann full associativity,90.54,90.39583675859299,-0.1441632414070142,original paper values listed in experiment plan
+LRU miss rate (%),IV-D diskann full associativity,90.37,90.20783202302508,-0.1621679769749278,original paper values listed in experiment plan
+mean_latency_ms_mean first/last reduction (%),IV-E diskann,7.87,4.866434419779486,-3.0035655802205143,original paper values listed in experiment plan
+demand_reads_per_query_mean first/last reduction (%),IV-E diskann,7.67,7.664156231120323,-0.005843768879676858,original paper values listed in experiment plan
+normalized unique pages,IV-D starling,0.769,0.7755186404348159,0.00651864043481587,original paper values listed in experiment plan
+one-touch pages (%),IV-D starling,75.44,76.09281869690928,0.6528186969092786,original paper values listed in experiment plan
+FIFO miss rate (%),IV-D starling full associativity,68.65,69.14378389479069,0.4937838947906812,original paper values listed in experiment plan
+LRU miss rate (%),IV-D starling full associativity,68.52,69.00384994092764,0.4838499409276409,original paper values listed in experiment plan
+mean_latency_ms_mean first/last reduction (%),IV-E starling,9.34,5.447332089290069,-3.892667910709931,original paper values listed in experiment plan
+demand_reads_per_query_mean first/last reduction (%),IV-E starling,8.78,8.4012404737554,-0.37875952624459863,original paper values listed in experiment plan
+normalized unique pages,IV-D margo,0.775,0.7752931597224638,0.0002931597224637983,original paper values listed in experiment plan
+one-touch pages (%),IV-D margo,75.29,75.36551584231115,0.07551584231114816,original paper values listed in experiment plan
+FIFO miss rate (%),IV-D margo full associativity,69.23,69.17678862730261,-0.0532113726973904,original paper values listed in experiment plan
+LRU miss rate (%),IV-D margo full associativity,69.11,69.04779513106851,-0.06220486893148802,original paper values listed in experiment plan
+mean_latency_ms_mean first/last reduction (%),IV-E margo,9.04,5.818133518194646,-3.2218664818053533,original paper values listed in experiment plan
+demand_reads_per_query_mean first/last reduction (%),IV-E margo,8.69,8.80984862181753,0.11984862181753009,original paper values listed in experiment plan

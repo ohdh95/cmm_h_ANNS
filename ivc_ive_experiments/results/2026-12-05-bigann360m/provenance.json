@@ -1,0 +1,67 @@
+{
+  "benchmark_source": "11aad108ee0e364ea056f89091f6d6ea58274af4",
+  "raw_archive_sha256": "2586ee27f4d986f2844c07cb4b2d48d47b912428b507897f6d39ec833e103864",
+  "raw_archive_bytes": 184304856,
+  "selected_runs": {
+    "smoke-diskann": {
+      "run": "smoke-diskann-01",
+      "binary": "09ab8c0483d3205642e8c87c8c360c042eb3e0207182c7e245db6d2424b43aed"
+    },
+    "smoke-starling": {
+      "run": "smoke-starling-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "smoke-margo": {
+      "run": "smoke-margo-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-anchor-diskann": {
+      "run": "ivc-anchor-diskann-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-anchor-starling": {
+      "run": "ivc-anchor-starling-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-anchor-margo": {
+      "run": "ivc-anchor-margo-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-rest-diskann": {
+      "run": "ivc-rest-diskann-04",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-rest-starling": {
+      "run": "ivc-rest-starling-04",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivc-rest-margo": {
+      "run": "ivc-rest-margo-04",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ivd-diskann": {
+      "run": "ivd-diskann-04",
+      "binary": "9adb07ecb3c3ed257fb0ec5fbebbe9f91de574715af4826174ea623cb7196df2"
+    },
+    "ivd-starling": {
+      "run": "ivd-starling-04",
+      "binary": "9adb07ecb3c3ed257fb0ec5fbebbe9f91de574715af4826174ea623cb7196df2"
+    },
+    "ivd-margo": {
+      "run": "ivd-margo-04",
+      "binary": "9adb07ecb3c3ed257fb0ec5fbebbe9f91de574715af4826174ea623cb7196df2"
+    },
+    "ive-diskann": {
+      "run": "ive-diskann-02",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ive-starling": {
+      "run": "ive-starling-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    },
+    "ive-margo": {
+      "run": "ive-margo-01",
+      "binary": "a31e1e106657b99ee05e7cdb50f386cf3614137a78fb19a33a09f6e7512a369d"
+    }
+  }
+}

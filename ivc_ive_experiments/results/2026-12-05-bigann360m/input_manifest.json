@@ -1,0 +1,85 @@
+{
+  "dataset": "BIGANN360M",
+  "source": {
+    "dataset": "BIGANN360M",
+    "base": "${SERVER_PATH}",
+    "queries": "${SERVER_PATH}",
+    "ground_truth": "${SERVER_PATH}",
+    "nodes": 360000000,
+    "dimensions": 128,
+    "data_type": "uint8",
+    "metric": "l2",
+    "page_size_bytes": 4096,
+    "node_record_size_bytes": 256,
+    "R": 31,
+    "L_build": 100,
+    "alpha": 1.2,
+    "ram_pq_bytes": 32,
+    "margo_nlist": 256,
+    "starling_bnf_iterations": 16,
+    "source_commits": {
+      "margo": "7e24023b950c1a31d993476a40f444dd69617ba7",
+      "starling": "17dc3e8a011533a62374445f53963e951b72883a",
+      "starling_partitioner": "ee8c04d2dbca4306636578f37992ee5c4c8f429f"
+    },
+    "verification": "Full mapping bijection and byte-for-byte comparison of all reordered records against identity",
+    "layouts": {
+      "diskann": {
+        "index_path_prefix": "${SERVER_PATH}",
+        "index_layout": "identity",
+        "disk_file_path": "${SERVER_PATH}"
+      },
+      "margo": {
+        "index_path_prefix": "${SERVER_PATH}",
+        "index_layout": "partition",
+        "disk_file_path": "${SERVER_PATH}",
+        "partition_path": "${SERVER_PATH}"
+      },
+      "starling": {
+        "index_path_prefix": "${SERVER_PATH}",
+        "index_layout": "partition",
+        "disk_file_path": "${SERVER_PATH}",
+        "partition_path": "${SERVER_PATH}"
+      }
+    }
+  },
+  "layout_record_equality_verified": true,
+  "files": {
+    "diskann/bigann360m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "43bd8a4caebc343ab760eb0b3f26ad0b19a54f8a8c542f2e4dfee032ace8f56f"
+    },
+    "diskann/bigann360m_pq_compressed.bin": {
+      "bytes": 11520000008,
+      "sha256": "8b54f21b9a053d44a817cfe5eb3eb318418484c7f4040191e40dbfea612d249f"
+    },
+    "diskann/bigann360m_pq_pivots.bin": {
+      "bytes": 136356,
+      "sha256": "155a2dd8fa03e8a9e51ccca6b78e8d8a58b903573a98d037346832a43cd1075e"
+    },
+    "starling/bigann360m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "12953bb58552ff85f645f09d4a6396d42763dc72b1f87e39445624fcd52f5e42"
+    },
+    "starling/bigann360m_partition.bin": {
+      "bytes": 2970000024,
+      "sha256": "3fe25b2985f4c245a61c2398b5a1121e52559bc9ec065e4b4ad252054bddb0a3"
+    },
+    "margo/bigann360m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "ee51b3e52348c892bfc449152f41175ec44fd9a5005aa3f17d6ce4f0c44d97b0"
+    },
+    "margo/bigann360m_partition.bin": {
+      "bytes": 2970000024,
+      "sha256": "74df4d4953e875faae168485022b64281ad26db9d89da0945386b7139b9bf514"
+    },
+    "query.public.10K.u8bin": {
+      "bytes": 1280008,
+      "sha256": "eca755831fc9a8004e14886df48b81109a8ed3bfc6b632509c93c0460a30d552"
+    },
+    "bigann360m-gt.bin": {
+      "bytes": 8000008,
+      "sha256": "c4edb213365eb82752493f794a3d62c1e8fd6fe490d11069f8ade064324f70de"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+2026-12-05 02:13 KST. The foreground QEMU process received SIGHUP from its sudo
+session while staging the DiskANN IV-C sweep. The three validated L=300 runs
+and three smoke runs completed before the interruption. No additional IV-C
+condition completed during the interrupted stage. Repeated connection errors
+came from the same stopped VM. The supervisor was stopped before any DEEP180M
+work began. Future loss of QMP pauses the active condition and does not consume
+its ordinary retry budget or begin DEEP180M early.
+
+2026-12-05 02:18 KST. A detached VM booted from a separate qcow2 overlay backed
+by the prior guest disk. QEMU, guest and host kernel versions, device geometry
+and guest-to-host CPU placement match the original Cylon+ run. The FTL was
+reinitialized on restart and the index is staged into the new guest. The
+incomplete runs and their logs are retained. Previously validated 10,000-query
+L=300 IDs and distances match byte-for-byte across all three layouts.
