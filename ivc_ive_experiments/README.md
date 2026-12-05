@@ -37,3 +37,5 @@ BIGANN360M의 DiskANN, Starling, MARGO가 같은 노드 레코드와 PQ 데이�
 DEEP1B의 첫 1억 8천만 개 벡터로 생성한 DiskANN·Starling·MARGO 레이아웃을 사용한다. 입력은 96차원 float32, 레코드는 512바이트, 페이지당 레코드는 8개다. 기본 그래프, PQ와 이 부분집합의 GT를 세 레이아웃이 공유한다.
 
 `deep-sync`를 시스템 RAM 백엔드로 빌드한다. `run_experiment.py --dataset deep180m --section ivc --retained-smoke --levels 300 50 100 150 200 250 350 400`으로 실행하면 레이아웃마다 인덱스와 PQ를 한 번 적재한다. 첫 패스는 원래 순서의 첫 120개 쿼리를 검사한다. 본 측정의 각 L은 장치 캐시·EPT를 초기화하고 전체 쿼리 1만 개를 연속 실행한다.
+
+- [2026-12-05 DEEP180M IV-C 결과](results/2026-12-05-deep180m/README.md)

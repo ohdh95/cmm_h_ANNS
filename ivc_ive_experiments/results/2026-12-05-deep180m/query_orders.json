@@ -1,0 +1,18 @@
+{
+  "original": {
+    "queries": 10000,
+    "sha256": {
+      "gt.bin": "072dbbdf10bacdf22c9480bd7241ebfeeb4a2148a1ca644a5949fb0fb759cefe",
+      "ids.bin": "9140e019602b8628f6f4a6aac3658bf206e332a92943eb113fb2b465fecc55d6",
+      "queries.bin": "8438fc763f14e0f9741fda15b3e11215aef089ce17d1ad47d53b52a7c9fda5bb"
+    }
+  },
+  "smoke": {
+    "queries": 120,
+    "sha256": {
+      "gt.bin": "59118f37358d20bbc0211244de84bd07f7c8b381a51ed521c61de076011954dd",
+      "ids.bin": "7f029d8e2f46f92626827ee8daa966064970b15ee6fbdb9d44880f2372dbfd38",
+      "queries.bin": "454c7b1616c1b3501f99d4fe92d9316ea813c11615f99bdb0c27c5e8207adc61"
+    }
+  }
+}

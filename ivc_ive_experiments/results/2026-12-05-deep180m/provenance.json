@@ -1,0 +1,43 @@
+{
+  "benchmark_source": "c36d7cd347f6f4b6da148dbe01cf61ff23e72c91",
+  "raw_archive_sha256": "5ff019b3b5571e257eca4bf84ed41379712207ed9851d550ed314c37dbaff3d8",
+  "raw_archive_bytes": 44234314,
+  "selected_runs": {
+    "diskann": {
+      "run": "deep-ivc-diskann-01",
+      "binary": {
+        "sha256": "084aaf58454ab657bf59b4f2b8d012e117aeac43a7daaea7545c809069c3ad7b",
+        "section": "ivc",
+        "order": "original",
+        "layout": "diskann",
+        "dataset": "DEEP180M",
+        "controller_revision": "c36d7cd347f6f4b6da148dbe01cf61ff23e72c91"
+      },
+      "graph_stage_count": 1
+    },
+    "starling": {
+      "run": "deep-ivc-starling-01",
+      "binary": {
+        "sha256": "084aaf58454ab657bf59b4f2b8d012e117aeac43a7daaea7545c809069c3ad7b",
+        "section": "ivc",
+        "order": "original",
+        "layout": "starling",
+        "dataset": "DEEP180M",
+        "controller_revision": "c36d7cd347f6f4b6da148dbe01cf61ff23e72c91"
+      },
+      "graph_stage_count": 1
+    },
+    "margo": {
+      "run": "deep-ivc-margo-01",
+      "binary": {
+        "sha256": "084aaf58454ab657bf59b4f2b8d012e117aeac43a7daaea7545c809069c3ad7b",
+        "section": "ivc",
+        "order": "original",
+        "layout": "margo",
+        "dataset": "DEEP180M",
+        "controller_revision": "c36d7cd347f6f4b6da148dbe01cf61ff23e72c91"
+      },
+      "graph_stage_count": 1
+    }
+  }
+}

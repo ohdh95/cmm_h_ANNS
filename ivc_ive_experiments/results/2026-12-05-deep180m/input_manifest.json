@@ -1,0 +1,113 @@
+{
+  "dataset": "DEEP180M",
+  "rows": 180000000,
+  "dims": 96,
+  "type": "float32",
+  "distance": "l2",
+  "record_bytes": 512,
+  "records_per_page": 8,
+  "R": 31,
+  "L_build": 100,
+  "pq_bytes": 32,
+  "margo_nlist": 256,
+  "starling_bnf_iterations": 16,
+  "original_row_range": [
+    0,
+    179999999
+  ],
+  "source": {
+    "base_url": "https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.1B.fbin",
+    "base_source_payload_range": [
+      8,
+      69120000007
+    ],
+    "source_rows": "original DEEP1B rows 0 through 179999999, retained order",
+    "source_etag": "\"ed22edcea08640670973dde650b852b9-5723\"",
+    "query_url": "https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/query.public.10K.fbin",
+    "base_sha256": "b82d9b511b5344cbb70bd3c51bdab845e7b11a8c5caaff34c5affad4bdd97925",
+    "query_sha256": "8438fc763f14e0f9741fda15b3e11215aef089ce17d1ad47d53b52a7c9fda5bb"
+  },
+  "source_commits": {
+    "margo": "7e24023b950c1a31d993476a40f444dd69617ba7",
+    "starling": "17dc3e8a011533a62374445f53963e951b72883a",
+    "starling_partitioner": "ee8c04d2dbca4306636578f37992ee5c4c8f429f"
+  },
+  "source_commit_evidence": "Recorded base revisions from the earlier BIGANN layout build using the same executable files",
+  "reused_build_record_sha256": "109890eb6d930b3724cd5809f381c32754e4f7aefbc0de3a6b014b47ee8f83c8",
+  "local_source_patches_sha256": {
+    "margo-server.patch": "b0ffbd21eb5d2209eaedb98dd1678b375ea2cfbff165709849d1710bdd6ac8d6",
+    "starling-server.patch": "0a5df2b395b3ad0ffd538508bbb32a31195aaed8eeb6db7bcf19779b05b25c3d"
+  },
+  "binary_sha256": {
+    "build-margo/tests/my_build_disk_index": "5b170c73d3cb4e99cc7afa549d142da93ea34d70de47229e475fd78d17d01a55",
+    "build-margo/my_gp/new_mincut": "41c076d747e1aa82e50073bc3f74e7868e4d6e2983d56000ad9d4281d932dccf",
+    "build-margo/tests/utils/index_relayout": "bea55476025d8ee2585febf63b4cc274a50ccab5b6dce48842a3effe27b872ef",
+    "starling-partitioner": "6fcc813797763d31f9a24c7fa025d1f0f2b0ed45e8379050cb3a3751461d4318",
+    "compute_groundtruth": "33a514d248e6331f97f3e48d330b647096ea8c0d3a71b367149adf361bbde680",
+    "verify_layout": "cadf358ce25f74a3cbe55627f2f3e3322ca1348e3da0256dd1cca4602cc997bb"
+  },
+  "files": {
+    "inputs/base.180M.fbin": {
+      "bytes": 69120000008,
+      "sha256": "b82d9b511b5344cbb70bd3c51bdab845e7b11a8c5caaff34c5affad4bdd97925"
+    },
+    "inputs/query.public.10K.fbin": {
+      "bytes": 3840008,
+      "sha256": "8438fc763f14e0f9741fda15b3e11215aef089ce17d1ad47d53b52a7c9fda5bb"
+    },
+    "deep180m-gt.bin": {
+      "bytes": 8000008,
+      "sha256": "072dbbdf10bacdf22c9480bd7241ebfeeb4a2148a1ca644a5949fb0fb759cefe"
+    },
+    "diskann/deep180m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "5ce86480a42b08bbd6578a1ea5f92d9a6ed8f2a96f4e8787ff28ebf17d2a83ac"
+    },
+    "diskann/deep180m_pq_compressed.bin": {
+      "bytes": 5760000008,
+      "sha256": "d3b63d7bdfe3f09892cded744a99d145c46f4aa7be1e1227c886c04421e07d7f"
+    },
+    "diskann/deep180m_pq_pivots.bin": {
+      "bytes": 103332,
+      "sha256": "c87fb258fd7fa113c1075196ea52da773a7c38187f39bbde4c5a94a145bb1c3d"
+    },
+    "starling/deep180m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "47b09d95f42bbff72aee43961d57b76bd31ace4cd80105f39e81198983aea24b"
+    },
+    "starling/deep180m_pq_compressed.bin": {
+      "bytes": 5760000008,
+      "sha256": "d3b63d7bdfe3f09892cded744a99d145c46f4aa7be1e1227c886c04421e07d7f"
+    },
+    "starling/deep180m_pq_pivots.bin": {
+      "bytes": 103332,
+      "sha256": "c87fb258fd7fa113c1075196ea52da773a7c38187f39bbde4c5a94a145bb1c3d"
+    },
+    "starling/deep180m_partition.bin": {
+      "bytes": 1530000024,
+      "sha256": "0b3584b8b0903941550516eb36a28916066302ce6e4c68e129f4e7b6b4160265"
+    },
+    "margo/deep180m_disk.index": {
+      "bytes": 92160004096,
+      "sha256": "7c48fac70fc213446900df15134d4e18faa93ac08fb545fc079a718a537f02b2"
+    },
+    "margo/deep180m_pq_compressed.bin": {
+      "bytes": 5760000008,
+      "sha256": "d3b63d7bdfe3f09892cded744a99d145c46f4aa7be1e1227c886c04421e07d7f"
+    },
+    "margo/deep180m_pq_pivots.bin": {
+      "bytes": 103332,
+      "sha256": "c87fb258fd7fa113c1075196ea52da773a7c38187f39bbde4c5a94a145bb1c3d"
+    },
+    "margo/deep180m_partition.bin": {
+      "bytes": 1530000024,
+      "sha256": "32a144fa2e2c068cdb9192a9f89f380edbdee33a34b8979a296daf77f4f03876"
+    }
+  },
+  "relayout_verification": "full bijection and byte equality of all records",
+  "layouts": {
+    "diskann": "diskann/deep180m",
+    "starling": "starling/deep180m",
+    "margo": "margo/deep180m"
+  }
+}

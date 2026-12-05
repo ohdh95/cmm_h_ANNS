@@ -1,0 +1,7 @@
+dataset,layout,L,metric,old_value,new_value,change
+DEEP180M,starling,300,latency_reduction_pct,19.03,18.99381608567309,-0.03618391432691226
+DEEP180M,starling,300,nand_reduction_pct,20.3,19.981285319167043,-0.31871468083295795
+DEEP180M,margo,300,latency_reduction_pct,22.72,23.124913422974526,0.40491342297452704
+DEEP180M,margo,300,nand_reduction_pct,24.22,24.104300373990895,-0.11569962600910344
+DEEP180M,margo_vs_starling,300,mean_latency_ms,4.55,5.099730832488703,0.5497308324887031
+DEEP180M,margo_vs_starling,300,demand_nand_reads,4.93,5.152563461271709,0.2225634612717089
