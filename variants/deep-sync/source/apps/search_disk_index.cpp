@@ -312,16 +312,37 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                      "================================================================="
                   << std::endl;
 
-    std::vector<std::vector<uint32_t>> query_result_ids(Lvec.size());
-    std::vector<std::vector<float>> query_result_dists(Lvec.size());
+    std::vector<uint32_t> pass_levels = Lvec;
+    std::vector<uint32_t> smoke_query_ids;
+    std::string smoke_prefix;
+    if (const char *prefix = std::getenv("DISKANN_IVCE_SMOKE_PREFIX"))
+    {
+        constexpr size_t smoke_count = 120;
+        if (!*prefix || result_output_prefix == prefix || query_num < smoke_count || !calc_recall_flag ||
+            !runtime_config.cmmh_backing || !wait_for_go || formal_plan || filtered_search ||
+            num_threads != 1 || beamwidth != 4 || recall_at != 10 || !raw_primary ||
+            runtime_config.helper_load.enabled)
+            throw std::invalid_argument("retained smoke requires a distinct prefix and parked T1/W4/K10 CMM-H search");
+        smoke_prefix = prefix;
+        const uint32_t smoke_level = 300;
+        diskann::require_measurement_outputs_absent(smoke_prefix, {smoke_level}, recall_at);
+        smoke_query_ids.assign(original_query_ids.begin(), original_query_ids.begin() + smoke_count);
+        pass_levels.insert(pass_levels.begin(), smoke_level);
+    }
+    std::vector<std::vector<uint32_t>> query_result_ids(pass_levels.size());
+    std::vector<std::vector<float>> query_result_dists(pass_levels.size());
 
     uint32_t optimized_beamwidth = 2;
 
     double best_recall = 0.0;
 
-    for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
+    for (uint32_t test_id = 0; test_id < pass_levels.size(); test_id++)
     {
-        uint32_t L = Lvec[test_id];
+        uint32_t L = pass_levels[test_id];
+        const bool smoke = !smoke_prefix.empty() && test_id == 0;
+        const size_t active_queries = smoke ? smoke_query_ids.size() : query_num;
+        const auto &pass_prefix = smoke ? smoke_prefix : result_output_prefix;
+        const auto &pass_query_ids = smoke ? smoke_query_ids : original_query_ids;
 
         if (L < recall_at)
         {
@@ -338,12 +359,12 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         else
             optimized_beamwidth = beamwidth;
 
-        query_result_ids[test_id].resize(recall_at * query_num);
-        query_result_dists[test_id].resize(recall_at * query_num);
+        query_result_ids[test_id].resize(recall_at * active_queries);
+        query_result_dists[test_id].resize(recall_at * active_queries);
 
-        auto stats = std::make_unique<diskann::QueryStats[]>(query_num);
+        auto stats = std::make_unique<diskann::QueryStats[]>(active_queries);
 
-        std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+        std::vector<uint64_t> query_result_ids_64(recall_at * active_queries);
         // Generic float/DEEP single-cell runs also need per-L cache barriers.
         // The strict BigANN formal-plan validation remains unchanged.
         if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
@@ -366,7 +387,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         }
 
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t i = 0; i < (int64_t)query_num; i++)
+        for (int64_t i = 0; i < (int64_t)active_queries; i++)
         {
             if (!filtered_search)
             {
@@ -443,7 +464,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
         if (raw_primary)
         {
-            for (size_t row = 0; row < query_num; ++row)
+            for (size_t row = 0; row < active_queries; ++row)
             {
                 const auto &value = stats[row];
                 if (value.clock_error != 0 || value.monotonic_raw_start_ns == 0 ||
@@ -462,72 +483,72 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         const uint64_t raw_batch_elapsed_ns =
             raw_primary ? raw_batch_end_ns - raw_batch_start_ns : 0;
         const std::chrono::duration<double> steady_diff = steady_batch_end - steady_batch_start;
-        const double qps = raw_primary ? static_cast<double>(query_num) * 1.0e9 /
+        const double qps = raw_primary ? static_cast<double>(active_queries) * 1.0e9 /
                                              static_cast<double>(raw_batch_elapsed_ns)
-                                       : static_cast<double>(query_num) / steady_diff.count();
+                                       : static_cast<double>(active_queries) / steady_diff.count();
         if (raw_primary)
         {
             diskann::cout << "MONOTONIC_BATCH_TIMING"
                           << " cell=" << cell_name << " l=" << L << " clock=CLOCK_MONOTONIC_RAW"
                           << " start_ns=" << raw_batch_start_ns << " end_ns=" << raw_batch_end_ns
-                          << " elapsed_ns=" << raw_batch_elapsed_ns << " rows=" << query_num
+                          << " elapsed_ns=" << raw_batch_elapsed_ns << " rows=" << active_queries
                           << " qps=" << std::setprecision(17) << qps << std::setprecision(2) << std::endl;
         }
         const double cycles_per_us = raw_primary ? 0.0 : tsc_calibration.cycles_per_microsecond();
 
         diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(), query_result_ids[test_id].data(),
-                                                   query_num, recall_at);
+                                                   active_queries, recall_at);
 
         const double mean_latency_us =
             raw_primary
                 ? diskann::get_mean_stats<uint64_t>(
-                      stats.get(), query_num, [](const diskann::QueryStats &value) { return value.total_latency_ns; }) /
+                      stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.total_latency_ns; }) /
                       1000.0
                 : diskann::get_mean_stats<unsigned long long>(
-                      stats.get(), query_num, [](const diskann::QueryStats &value) { return value.total_cycle; }) /
+                      stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.total_cycle; }) /
                       cycles_per_us;
 
         const double latency_999_us =
             raw_primary ? static_cast<double>(diskann::get_percentile_stats<uint64_t>(
-                              stats.get(), query_num, 0.999,
+                              stats.get(), active_queries, 0.999,
                               [](const diskann::QueryStats &value) { return value.total_latency_ns; })) /
                               1000.0
                         : static_cast<double>(diskann::get_percentile_stats<unsigned long long>(
-                              stats.get(), query_num, 0.999,
+                              stats.get(), active_queries, 0.999,
                               [](const diskann::QueryStats &value) { return value.total_cycle; })) /
                               cycles_per_us;
 
-        auto mean_ios = diskann::get_mean_stats<uint32_t>(stats.get(), query_num,
+        auto mean_ios = diskann::get_mean_stats<uint32_t>(stats.get(), active_queries,
                                                           [](const diskann::QueryStats &stats) { return stats.n_ios; });
 
         const double mean_cpu_cycles =
             raw_primary ? 0.0
                         : diskann::get_mean_stats<unsigned long long>(
-                              stats.get(), query_num, [](const diskann::QueryStats &value) { return value.cpu_cycle; });
+                              stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.cpu_cycle; });
         const double mean_cpu1_cycles =
             raw_primary
                 ? 0.0
                 : diskann::get_mean_stats<unsigned long long>(
-                      stats.get(), query_num, [](const diskann::QueryStats &value) { return value.cpu_cycle1; });
+                      stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.cpu_cycle1; });
         const double mean_cpu2_cycles =
             raw_primary
                 ? 0.0
                 : diskann::get_mean_stats<unsigned long long>(
-                      stats.get(), query_num, [](const diskann::QueryStats &value) { return value.cpu_cycle2; });
+                      stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.cpu_cycle2; });
         const double mean_cpu3_cycles =
             raw_primary
                 ? 0.0
                 : diskann::get_mean_stats<unsigned long long>(
-                      stats.get(), query_num, [](const diskann::QueryStats &value) { return value.cpu_cycle3; });
+                      stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.cpu_cycle3; });
         const double mean_io_cycles =
             raw_primary ? 0.0
                         : diskann::get_mean_stats<unsigned long long>(
-                              stats.get(), query_num, [](const diskann::QueryStats &value) { return value.io_cycle; });
+                              stats.get(), active_queries, [](const diskann::QueryStats &value) { return value.io_cycle; });
 
         auto get_zero_copy_totals = [&](uint32_t cpu_stage, size_t order_bucket) {
             unsigned long long total_cycles = 0;
             unsigned long long total_count = 0;
-            for (uint64_t i = 0; i < query_num; i++)
+            for (uint64_t i = 0; i < active_queries; i++)
             {
                 const auto &cur = stats[i];
                 const unsigned long long *cycles = nullptr;
@@ -555,9 +576,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         };
 
         auto to_us = [&](const std::pair<unsigned long long, unsigned long long> &v) {
-            if (query_num == 0)
+            if (active_queries == 0)
                 return 0.0;
-            return static_cast<double>(v.first) / static_cast<double>(query_num) / cycles_per_us;
+            return static_cast<double>(v.first) / static_cast<double>(active_queries) / cycles_per_us;
         };
 
         auto print_zero_copy_stage = [&](uint32_t cpu_stage, const std::string &stage_name) {
@@ -595,9 +616,10 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         double recall = 0;
         if (calc_recall_flag)
         {
-            recall = diskann::calculate_recall((uint32_t)query_num, gt_ids, gt_dists, (uint32_t)gt_dim,
+            recall = diskann::calculate_recall((uint32_t)active_queries, gt_ids, gt_dists, (uint32_t)gt_dim,
                                                query_result_ids[test_id].data(), recall_at, recall_at);
-            best_recall = std::max(recall, best_recall);
+            if (!smoke)
+                best_recall = std::max(recall, best_recall);
         }
 
         diskann::cout << std::setw(6) << L << std::setw(12) << optimized_beamwidth << std::setw(16) << qps
@@ -620,11 +642,11 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         print_zero_copy_stage(1, "CPU1");
         print_zero_copy_stage(2, "CPU2");
         print_zero_copy_stage(3, "CPU3");
-        const std::string raw_stats_file = diskann::raw_query_stats_path(result_output_prefix, L);
-        diskann::write_raw_query_stats_csv(raw_stats_file, cell_name, L, stats.get(), query_num, original_query_ids,
+        const std::string raw_stats_file = diskann::raw_query_stats_path(pass_prefix, L);
+        diskann::write_raw_query_stats_csv(raw_stats_file, cell_name, L, stats.get(), active_queries, pass_query_ids,
                                            tsc_calibration, runtime_config.timing_policy);
         diskann::cout << "RAW_QUERY_STATS"
-                      << " cell=" << cell_name << " l=" << L << " rows=" << query_num
+                      << " cell=" << cell_name << " l=" << L << " rows=" << active_queries
                       << " path=" << std::quoted(raw_stats_file);
         if (raw_primary)
         {
@@ -637,12 +659,12 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             diskann::cout << " tsc_hz=" << std::setprecision(17) << tsc_calibration.hz;
         }
         diskann::cout << std::setprecision(2) << std::endl;
-        diskann::write_query_result_bins_no_replace(result_output_prefix, L, query_result_ids[test_id].data(),
-                                                    query_result_dists[test_id].data(), query_num, recall_at);
+        diskann::write_query_result_bins_no_replace(pass_prefix, L, query_result_ids[test_id].data(),
+                                                    query_result_dists[test_id].data(), active_queries, recall_at);
         diskann::cout << "QUERY_RESULT_BINS"
-                      << " cell=" << cell_name << " l=" << L << " rows=" << query_num << " dimensions=" << recall_at
-                      << " ids_path=" << std::quoted(diskann::query_result_ids_path(result_output_prefix, L))
-                      << " dists_path=" << std::quoted(diskann::query_result_dists_path(result_output_prefix, L))
+                      << " cell=" << cell_name << " l=" << L << " rows=" << active_queries << " dimensions=" << recall_at
+                      << " ids_path=" << std::quoted(diskann::query_result_ids_path(pass_prefix, L))
+                      << " dists_path=" << std::quoted(diskann::query_result_dists_path(pass_prefix, L))
                       << " publication=no-overwrite" << std::endl;
         if (formal_plan || (runtime_config.cmmh_backing && wait_for_go))
             diskann::cmmh_l_measured_ack_gate(cell_name, L, wait_for_go, std::cin, diskann::cout);

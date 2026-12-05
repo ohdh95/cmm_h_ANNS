@@ -35,20 +35,20 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def columns(path):
+def columns(path, rows):
     values = np.fromfile(path, dtype='<u4')
-    assert tuple(values[:2]) == (10_000,10)
-    return values[2:].reshape(10_000,10)
+    assert tuple(values[:2]) == (rows,10)
+    return values[2:].reshape(rows,10)
 
 
-def compare(one, other):
-    left,right = columns(one/'ids.bin'),columns(other/'ids.bin')
+def compare(one, other, rows=10_000):
+    left,right = columns(one/'ids.bin',rows),columns(other/'ids.bin',rows)
+    left_dist,right_dist = columns(one/'distances.bin',rows),columns(other/'distances.bin',rows)
+    if not np.array_equal(left_dist,right_dist):
+        raise ValueError(f'returned distances disagree: {one} and {other}')
     changed = np.any(left!=right, axis=1)
     if not np.any(changed):
         return 0
-    left_dist,right_dist = columns(one/'distances.bin'),columns(other/'distances.bin')
-    if not np.array_equal(left_dist[changed],right_dist[changed]):
-        raise ValueError(f'returned IDs and distances disagree outside ties: {one} and {other}')
     for row in np.flatnonzero(changed):
         positions = dict(zip(left[row],left_dist[row]))
         if any(positions.get(node_id,distance)!=distance for node_id,distance in zip(right[row],right_dist[row])):
@@ -103,7 +103,7 @@ def reduce(base,new):
     return 100*(1-new/base)
 
 
-def ivc(selected, out):
+def ivc(selected, out, dataset='BIGANN360M'):
     rows=[]
     dirs={}
     for layout in LAYOUTS:
@@ -125,7 +125,7 @@ def ivc(selected, out):
             normalized=r['demand_nand_reads']/baseline['demand_nand_reads']
             latency_improvement=reduce(baseline['mean_latency_ms'],r['mean_latency_ms'])
             nand_improvement=reduce(baseline['demand_nand_reads'],r['demand_nand_reads'])
-        r.update(dataset='BIGANN360M',helper=0,next_n=0,prefetch_nand_reads=0,normalized_nand=normalized,
+        r.update(dataset=dataset,helper=0,next_n=0,prefetch_nand_reads=0,normalized_nand=normalized,
                  latency_reduction_pct=latency_improvement,nand_reduction_pct=nand_improvement,
                  queries_with_tied_output_difference=ties)
     table(out/'ivc-summary.csv',rows)
@@ -227,7 +227,7 @@ def ive(root, selected, out):
     return rows,summary
 
 
-def figures(directory, c, d, e):
+def figures(directory, c, d, e, ivc_prefix='bigann'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -247,8 +247,8 @@ def figures(directory, c, d, e):
         plt.close(fig)
     if c:
         for name,x,y,sx,sy in [
-            ('bigann_latency','Mean search latency (ms)','Recall@10 (%)','mean_latency_ms','recall_at_10_pct'),
-            ('bigann_nand','Search list size L','Normalized NAND reads per query','L','normalized_nand')]:
+            (f'{ivc_prefix}_latency','Mean search latency (ms)','Recall@10 (%)','mean_latency_ms','recall_at_10_pct'),
+            (f'{ivc_prefix}_nand','Search list size L','Normalized NAND reads per query','L','normalized_nand')]:
             data=[]
             for layout in LAYOUTS:
                 rows=[r for r in c if r['layout']==layout and r[sy] is not None]
