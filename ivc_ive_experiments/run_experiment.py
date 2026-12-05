@@ -1,6 +1,7 @@
 """Drive the DiskANN source snapshots through the attested Cylon V2 gates."""
 import argparse
 import csv
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,22 @@ from prepare_inputs import BASELINE, LAYOUTS, PAYLOAD, digest, save
 
 LEVELS = (300, 50, 100, 150, 200, 250, 350, 400)
 GATES = {'CMMH_READY', 'CMMH_L_READY', 'CMMH_L_MEASURED', 'CMMH_MEASURED', 'IVCE_WINDOW'}
+
+
+@dataclass(frozen=True)
+class Dataset:
+    slug: str
+    label: str
+    dtype: str
+    nodes: int
+    layout_dir: str
+    orders_dir: str
+
+
+BIGANN = Dataset('bigann360m','BIGANN360M','uint8',360_000_000,
+                 'iv-a-deferred-layouts-2026-12-04','ivc-ive-2026-12-05-orders')
+DEEP = Dataset('deep180m','DEEP180M','float',180_000_000,'deep180m-layouts-2026-12-05','deep180m-orders')
+DATASETS = {dataset.slug:dataset for dataset in (BIGANN,DEEP)}
 
 
 class Gate:
@@ -69,10 +86,10 @@ def matrix(path, rows, cols, code):
     return struct.unpack_from(f'<{rows*cols}{code}', blob, 8)
 
 
-def recall(out, truth, n):
+def recall(out, truth, n, dataset=BIGANN):
     ids = matrix(out/'ids.bin', n, 10, 'I')
-    if not all(x < 360_000_000 for x in ids):
-        raise ValueError('returned ID outside BIGANN360M')
+    if not all(x < dataset.nodes for x in ids):
+        raise ValueError(f'returned ID outside {dataset.label}')
     matrix(out/'distances.bin', n, 10, 'f')
     blob = truth.read_bytes()
     assert struct.unpack_from('<II', blob) == (n, 100)
@@ -132,18 +149,20 @@ def verify_backing(host, process, backing, binary, graph, cpu):
     return proof
 
 
-def args_for(host, binary, layout, order, prefix, levels, section, plan, trace_capacity):
+def args_for(host, binary, layout, order, prefix, levels, section, plan, trace_capacity, dataset, smoke_prefix):
     mount = PurePosixPath(host.info['input_mount'])
-    share = mount/'iv-a-deferred-layouts-2026-12-04'
-    files = mount/'ivc-ive-2026-12-05-orders'/order
-    pq = str(share/'diskann'/'bigann360m')
-    graph = str(share/layout/'bigann360m_disk.index')
+    share = mount/dataset.layout_dir
+    files = mount/dataset.orders_dir/order
+    pq = str(share/'diskann'/dataset.slug)
+    graph = str(share/layout/f'{dataset.slug}_disk.index')
     env = ['env', 'OMP_NUM_THREADS=1', 'OMP_DYNAMIC=FALSE', 'OMP_PROC_BIND=TRUE',
            'OMP_PLACES={0},{1},{2},{3},{4},{5},{6},{7}', 'OMP_WAIT_POLICY=PASSIVE', 'MKL_NUM_THREADS=1', f'LD_LIBRARY_PATH={mount}/lib']
     if plan:
         env += [f'DISKANN_IVCE_PASS_PLAN={plan}']
+    if smoke_prefix:
+        env += [f'DISKANN_IVCE_SMOKE_PREFIX={smoke_prefix}']
     argv = [*env, 'numactl', '--physcpubind=0-7', f"--membind={host.info['dram_node']}", binary,
-            '--data_type','uint8','--dist_fn','l2','--storage_backend','cmmh',
+            '--data_type',dataset.dtype,'--dist_fn','l2','--storage_backend','cmmh',
             '--index_path_prefix',pq,'--disk_index_file',graph,
             '--query_file',str(files/'queries.bin'),'--gt_file',str(files/'gt.bin'),
             '--query_ids_file',str(files/'ids.bin'),'--result_path',prefix,
@@ -153,7 +172,7 @@ def args_for(host, binary, layout, order, prefix, levels, section, plan, trace_c
             '--cmmh_zero_copy','true','--cmmh_cpu_prefetch','false',
             '--cmmh_timing_policy','clock-monotonic-raw-primary-v1','--cmmh_wait_for_go']
     if layout!='diskann':
-        argv += ['--layout_map_file',str(share/layout/'bigann360m_partition.bin')]
+        argv += ['--layout_map_file',str(share/layout/f'{dataset.slug}_partition.bin')]
     if section=='ivd':
         argv += ['--page_reference_trace','--page_trace_max_records',str(trace_capacity)]
     else:
@@ -164,7 +183,7 @@ def args_for(host, binary, layout, order, prefix, levels, section, plan, trace_c
 
 def experiment(a, host, Stream):
     run_id = a.output.name
-    n = 120 if a.order=='smoke' else 10_000
+    dataset = DATASETS[a.dataset]
     guest_dir = '/home/iva/cmmh-iv-a/results/ivce-'+run_id
     host.remote(['mkdir','-m','700',guest_dir])
     binary = guest_dir+'/search_disk_index'
@@ -175,9 +194,13 @@ def experiment(a, host, Stream):
     prefix = guest_dir+'/result'
     plan = None
     cases = [(level, a.order, False, a.output/f'L{level}', prefix) for level in a.levels]
+    smoke_prefix = None
+    if a.retained_smoke:
+        smoke_prefix = guest_dir+'/smoke'
+        cases.insert(0,(300,'smoke',False,a.output/'smoke-L300',smoke_prefix))
     if a.section == 'ive':
         plan = guest_dir+'/pass-plan.txt'
-        order_root = PurePosixPath(host.info['input_mount'])/'ivc-ive-2026-12-05-orders'
+        order_root = PurePosixPath(host.info['input_mount'])/dataset.orders_dir
         cases = []
         lines = []
         for order in a.orders:
@@ -191,7 +214,8 @@ def experiment(a, host, Stream):
         local_plan = a.output/'pass-plan.txt'
         local_plan.write_text('\n'.join(lines)+'\n')
         host.guest.upload(local_plan,plan)
-    argv, graph = args_for(host,binary,a.layout,a.order,prefix,a.levels,a.section,plan,a.trace_capacity)
+    argv, graph = args_for(host,binary,a.layout,a.order,prefix,a.levels,a.section,plan,a.trace_capacity,
+                          dataset,smoke_prefix)
     save(a.output/'command.json',argv)
     environment = host.environment(list(range(8)))
     environment['host_cpu_model'] = next(
@@ -203,7 +227,7 @@ def experiment(a, host, Stream):
     revision = subprocess.check_output(
         ['git','-C',str(Path(__file__).resolve().parent),'rev-parse','HEAD'],text=True).strip()
     save(a.output/'binary.json',{'sha256':digest(a.binary),'section':a.section,'order':a.order,
-                                'layout':a.layout,'controller_revision':revision})
+                                'layout':a.layout,'dataset':dataset.label,'controller_revision':revision})
     status = json.loads(host.q.command('qom-get',{'path':'/machine/peripheral/femu-cxlssd',
                                                  'property':'ispass-trace'}))
     assert status['enabled'] is False
@@ -225,11 +249,12 @@ def experiment(a, host, Stream):
             gate.proceed()
         paired = {}
         for index,(level,order,windowed,target,run_prefix) in enumerate(cases):
+            n = 120 if order=='smoke' else 10_000
             if not trace_pass:
                 gate.wait('CMMH_L_READY', 120, level)
             if plan and gate.records['IVCE_PASS'] != {'index':str(index),'windowed':str(int(windowed))}:
                 raise ValueError('guest did not reach the expected IV-E pass')
-            order_dir = a.share/'ivc-ive-2026-12-05-orders'/order
+            order_dir = a.share/dataset.orders_dir/order
             target.mkdir()
             raw = host.stats(target,'before_clear')
             if raw['pending']['pending']:
@@ -262,10 +287,11 @@ def experiment(a, host, Stream):
                 host.guest.fetch(f'{run_prefix}_{level}_page_trace.bin',target/'page_trace.bin')
             timings=latency(target/'queries.csv',order_dir/'ids.bin',level)
             save(target/'summary.json',{'verified':True,'layout':a.layout,'section':a.section,'order':order,
+                'dataset':dataset.label,
                 'W':4,'L':level,'K':10,'T':1,'queries':n,'read_windows':window_counts,
                 'mean_latency_ms':statistics.mean(timings)/1e6,
                 'demand_nand_reads':count,'nand_reads_per_query':count/n,
-                'recall_at_10_pct':recall(target,order_dir/'gt.bin',n)})
+                'recall_at_10_pct':recall(target,order_dir/'gt.bin',n,dataset)})
             if plan:
                 result = (count,digest(target/'ids.bin'),digest(target/'distances.bin'))
                 if windowed and paired[order]!=result:
@@ -297,15 +323,22 @@ def main():
     for k in ('ivb-scripts','runtime','share','output','binary'):
         parser.add_argument('--'+k,type=Path,required=True)
     parser.add_argument('--layout',choices=LAYOUTS,required=True)
+    parser.add_argument('--dataset',choices=DATASETS,default=BIGANN.slug)
     parser.add_argument('--section',choices=('ivc','ivd','ive','smoke'),required=True)
     parser.add_argument('--order',default=BASELINE)
     parser.add_argument('--levels',type=int,nargs='+',default=[300])
     parser.add_argument('--orders',nargs='+',default=[f'seed-{seed}' for seed in range(42,47)])
     parser.add_argument('--trace-capacity',type=int)
+    parser.add_argument('--retained-smoke',action='store_true')
     a=parser.parse_args()
     from re import fullmatch
     assert fullmatch(r'(original|smoke|seed-4[2-6])',a.order)
     assert all(level in LEVELS for level in a.levels) and len(set(a.levels))==len(a.levels)
+    if a.dataset==DEEP.slug and a.section not in ('ivc','smoke'):
+        raise ValueError('DEEP180M uses the IV-C beam search only')
+    if a.retained_smoke and (a.dataset!=DEEP.slug or a.section!='ivc' or a.order!=BASELINE
+                             or a.levels[0]!=300):
+        raise ValueError('retained smoke requires DEEP180M IV-C with L=300 first')
     if a.section=='ivd' and a.levels!=[300]:
         raise ValueError('IV-D requires a single L=300 logical trace')
     if a.trace_capacity is None:
